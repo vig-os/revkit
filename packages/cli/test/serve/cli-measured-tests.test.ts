@@ -1,19 +1,25 @@
-// Issue #289: the gate's self-test used to sit inside the measured `packages/cli`
-// leg and spike it by ~780 descriptors. `bun test` with no positional argument
-// walks test files in raw `readdir` order, so where the self-test landed
-// decided whether growth cleared the 1800 budget (~1600 early, ~2300 late
-// across 16 CI runs). The fix is TWO parts, and both are pinned here:
+// Issue #289: the fd-budget gate's self-test used to sit inside the measured
+// `packages/cli` leg and spike it by ~780 descriptors. `bun test` with no
+// positional argument walks test files in raw `readdir` order, so where the
+// self-test landed decided whether growth cleared the 1800 budget (~1600
+// early, ~2300 late across 16 CI runs). The fix is TWO parts, and both are
+// pinned here:
 //
 //   1. `scripts/cli-measured-tests.sh` passes `bun test` an explicit
-//      `LC_ALL=C`-sorted, `./`-PREFIXED file list with
-//      `./test/serve/fd-budget-script.test.ts` EXCLUDED. On `bun 1.3.13`, a
-//      bare path like `test/a.test.ts` is treated as a FILTER and `bun` runs
-//      files in raw readdir order; a `./`-prefixed path is treated as a FILE
-//      and `bun` runs files in the input order (the `bun honors the emitted
-//      order` test below proves this against a toy tree).
-//   2. `justfile.project` runs the self-test in its own `bun test`
-//      invocation OUTSIDE `run_leg`, so its planted descriptors are not
-//      inside the tree `scripts/fd-budget.sh` watches.
+//      `LC_ALL=C`-sorted, `./`-PREFIXED file list with both gate self-tests
+//      EXCLUDED: `./test/serve/fd-budget-script.test.ts` and
+//      `./test/serve/cli-measured-tests.test.ts` (this file). On `bun
+//      1.3.13`, a bare path like `test/a.test.ts` is treated as a FILTER
+//      and `bun` runs files in raw readdir order; a `./`-prefixed path is
+//      treated as a FILE and `bun` runs files in the input order (the `bun
+//      honors the emitted order` test below proves this against a toy tree).
+//   2. `justfile.project` runs both self-tests in their own `bun test`
+//      invocation OUTSIDE `run_leg`, so neither the fd-budget-script's
+//      ~780 end-to-end descriptors nor THIS file's proof-spawned `bun
+//      test` child run inside the tree `scripts/fd-budget.sh` watches.
+//      Measured difference (CI, sorted order): leaving this file inside
+//      the tree drives the leg to peak 6158 / growth 3381; excluding it
+//      settles growth at ~1580 against the 1800 budget.
 //
 // Why this test stays end-to-end against the SCRIPT. An earlier revision of
 // the fix (and this test) only sorted the file list in JavaScript and
@@ -33,8 +39,14 @@ import { join, resolve as resolvePath } from "node:path";
 const REPO_ROOT = resolvePath(import.meta.dirname!, "..", "..", "..", "..");
 const SCRIPT = resolvePath(REPO_ROOT, "scripts", "cli-measured-tests.sh");
 const CLI_ROOT = resolvePath(REPO_ROOT, "packages", "cli");
-const EXCLUDED_REL = "test/serve/fd-budget-script.test.ts";
-const EXCLUDED_PREFIXED = `./${EXCLUDED_REL}`;
+/** The two gate self-tests the script excludes from the measured leg, each
+ * for the same reason: both spawn heavy children that would be measured by
+ * `fd-budget.sh` if they ran inside the tree it watches. */
+const EXCLUDED_REL = [
+  "test/serve/fd-budget-script.test.ts",
+  "test/serve/cli-measured-tests.test.ts",
+];
+const EXCLUDED_PREFIXED = EXCLUDED_REL.map((p) => `./${p}`);
 
 /** Spawn the real script and return its stdout file list.
  *
@@ -57,16 +69,20 @@ async function listFiles(extraArgs: string[] = []): Promise<string[]> {
 }
 
 describe("cli-measured-tests.sh file list (#289)", () => {
-  test("the gate self-test is excluded", async () => {
+  test("both gate self-tests are excluded", async () => {
     const files = await listFiles();
     // Check both spellings — the script emits `./`-prefixed paths; a
     // regression that drops the prefix would also change the shape the
     // exclusion matches against.
-    expect(
-      files,
-      "`./test/serve/fd-budget-script.test.ts` must be excluded — it runs in its own `bun test` invocation outside `fd-budget.sh`'s measured tree",
-    ).not.toContain(EXCLUDED_PREFIXED);
-    expect(files).not.toContain(EXCLUDED_REL);
+    for (const prefixed of EXCLUDED_PREFIXED) {
+      expect(
+        files,
+        `${prefixed} must be excluded — it runs in its own \`bun test\` invocation outside \`fd-budget.sh\`'s measured tree`,
+      ).not.toContain(prefixed);
+    }
+    for (const rel of EXCLUDED_REL) {
+      expect(files).not.toContain(rel);
+    }
   });
 
   test("the file list is deterministic (LC_ALL=C sorted) across two consecutive runs", async () => {
@@ -108,30 +124,35 @@ describe("cli-measured-tests.sh file list (#289)", () => {
   test("count matches an independent glob over `packages/cli/test` (guards a dropped subtree)", async () => {
     // Count the test files with Bun's own glob and compare against the
     // script's output. A silently dropped subtree (e.g. `! -path
-    // "./test/serve/*"` instead of just the one file) would show up as a
+    // "./test/serve/*"` instead of just the two files) would show up as a
     // mismatch here even if nested files still appeared from another
     // subtree.
     const files = await listFiles();
     const glob = new Bun.Glob("test/**/*.test.ts");
+    const excluded = new Set(EXCLUDED_REL);
     const independent: string[] = [];
     for await (const entry of glob.scan({ cwd: CLI_ROOT, onlyFiles: true })) {
-      if (entry === EXCLUDED_REL) continue;
+      if (excluded.has(entry)) continue;
       independent.push(entry);
     }
     expect(
       files.length,
-      `script emitted ${files.length} file(s); Bun.Glob found ${independent.length} (excluded ${EXCLUDED_REL}). A subtree was dropped.`,
+      `script emitted ${files.length} file(s); Bun.Glob found ${independent.length} (excluded ${[...excluded].join(", ")}). A subtree was dropped.`,
     ).toBe(independent.length);
   });
 
-  test("the real `packages/cli` test tree contains the self-test, so its exclusion is load-bearing", async () => {
-    // Guard against the exclusion becoming a no-op if the file is ever moved.
-    // The script excludes a specific path; if that path stops existing, the
-    // exclusion test above still passes (the file is "not in the list") while
-    // nothing is excluded any more.
-    const path = resolvePath(REPO_ROOT, "packages", "cli", EXCLUDED_REL);
-    const stat = await Bun.file(path).exists();
-    expect(stat, `${path} must exist — the exclusion is written against this path`).toBe(true);
+  test("the real `packages/cli` test tree contains both excluded files, so their exclusions are load-bearing", async () => {
+    // Guard against an exclusion becoming a no-op if a file is ever moved.
+    // The script excludes specific paths; if a path stops existing, the
+    // exclusion test above still passes (the file is "not in the list")
+    // while nothing is excluded any more.
+    for (const rel of EXCLUDED_REL) {
+      const path = resolvePath(REPO_ROOT, "packages", "cli", rel);
+      const stat = await Bun.file(path).exists();
+      expect(stat, `${path} must exist — the exclusion is written against this path`).toBe(
+        true,
+      );
+    }
   });
 
   test("bun honors the emitted order end to end (toy tree, 5 files, readdir != sorted)", async () => {

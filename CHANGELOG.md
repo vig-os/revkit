@@ -132,15 +132,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     placement cleared the 1800 budget and every early one passed, and a single unrelated `test/serve/` file (PRs
     #280, #283) was enough to flip the order — neither added a leak.
   - `justfile.project` now runs the measured `packages/cli` leg via `scripts/cli-measured-tests.sh`, which passes
-    `bun test` an explicit `LC_ALL=C`-sorted, `./`-PREFIXED file list with `test/serve/fd-budget-script.test.ts`
-    excluded. The `./` prefix is load-bearing: on bun 1.3.13 a bare path argument is treated as a FILTER and bun
-    still runs matches in raw readdir order; a `./`-prefixed path is treated as a FILE and bun runs the files in
-    the input order. `packages/cli/test/serve/cli-measured-tests.test.ts` pins both halves — the script's output
-    shape and the runtime behaviour — against a toy test tree whose readdir order differs from sorted order.
-  - The gate self-test runs in its own `bun test` invocation after the measured leg, OUTSIDE `fd-budget.sh`'s
+    `bun test` an explicit `LC_ALL=C`-sorted, `./`-PREFIXED file list with both gate self-tests
+    (`test/serve/fd-budget-script.test.ts` and `test/serve/cli-measured-tests.test.ts`) excluded. The `./` prefix
+    is load-bearing: on bun 1.3.13 a bare path argument is treated as a FILTER and bun still runs matches in raw
+    readdir order; a `./`-prefixed path is treated as a FILE and bun runs the files in the input order.
+    `packages/cli/test/serve/cli-measured-tests.test.ts` pins both halves — the script's output shape and the
+    runtime behaviour — against a toy test tree whose readdir order differs from sorted order.
+  - Both gate self-tests run in their own `bun test` invocation after the measured leg, OUTSIDE `fd-budget.sh`'s
     watched tree, under a 180 s `timeout --signal=ABRT` bound documented alongside the cli leg's 540 s — a gate
     measuring its own self-test is the loop this fix removes, and an unbounded hang here would reproduce #74's
-    dead-job failure mode on the single file this leg exists to run.
+    dead-job failure mode on the files this leg exists to run. `cli-measured-tests.test.ts` is excluded for the
+    same reason the fd-budget-script file is: one of its tests spawns a full `bun test` child over a toy tree to
+    prove the ordering end to end, and that child briefly opens hundreds of module-graph descriptors inside the
+    measured tree (CI measured: growth 3381 inside vs. 1580 outside, against the 1800 budget).
   - Budget numbers are unchanged; the stale `justfile.project` comments quoting CI growth of ~1284 are updated
     to the post-#289 figure (~1580, measured on this PR; dev immediately before the fix landed measured 1633 with
     the self-test still inside the measured tree) with the matching doubling-arithmetic and a pointer to #289. The

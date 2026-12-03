@@ -28,13 +28,26 @@
 # adding a leak.
 #
 # This script fixes order by passing bun test an explicit
-# `LC_ALL=C`-sorted, `./`-PREFIXED file list and excludes
-# `./test/serve/fd-budget-script.test.ts` from it — the justfile
-# runs that self-test separately, OUTSIDE `fd-budget.sh`'s measured
-# tree. When developer `*args` are given to `just test`, they are
-# passed through to bun test and the exclusion is skipped (a
-# developer running a specific file is not asking for the full-leg
-# ordering guard; the guard's subject is CI's no-args run).
+# `LC_ALL=C`-sorted, `./`-PREFIXED file list and excludes TWO files
+# from it, each for the same reason: they are the gate's own
+# self-tests and running them inside the measured tree would be the
+# gate measuring itself.
+#
+#   - `./test/serve/fd-budget-script.test.ts` spawns ~780 descriptors
+#     via end-to-end children that drive `scripts/fd-budget.sh` over
+#     a real child; inside the measured tree its spike sits on top of
+#     the per-cycle #87 leak and clears the 1800 growth budget.
+#   - `./test/serve/cli-measured-tests.test.ts` is this script's own
+#     end-to-end proof — one of its tests spawns a full `bun test`
+#     child over a toy tree to assert bun honored the emitted order;
+#     that child briefly opens hundreds of module-graph descriptors
+#     inside the measured tree and the same growth ceiling fires.
+#
+# The justfile runs both files separately, OUTSIDE `fd-budget.sh`'s
+# measured tree. When developer `*args` are given to `just test`,
+# they are passed through to bun test and the exclusions are skipped
+# (a developer running a specific file is not asking for the
+# full-leg ordering guard; the guard's subject is CI's no-args run).
 #
 # Invoked by `justfile.project` as:
 #   ./scripts/cli-measured-tests.sh --timeout <ms> [<bun-test-args>...]
@@ -98,7 +111,8 @@ fi
 # tree).
 mapfile -t files < <(
   find ./test -type f -name "*.test.ts" \
-    ! -path "./test/serve/fd-budget-script.test.ts" |
+    ! -path "./test/serve/fd-budget-script.test.ts" \
+    ! -path "./test/serve/cli-measured-tests.test.ts" |
     LC_ALL=C sort
 )
 

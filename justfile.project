@@ -342,27 +342,38 @@ test *args:
     # when a human is debugging the cli leg — and is not CI's path. CI runs
     # `just test` with no args.
     run_leg packages/cli "{{test_leg_timeout_cli}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- env REVKIT_E2E_BUILD=1 ./scripts/cli-measured-tests.sh --timeout "{{bun_test_timeout_ms}}" {{ args }}
-    # The fd-budget gate self-test (#86, #289), run OUTSIDE `run_leg` so its
-    # ~780 planted descriptors are not inside the tree `fd-budget.sh` watches
-    # above. Running it under the gate would be the gate measuring itself.
-    # Only run it when no `{{ args }}` filter is set — a developer passing a
-    # path filter to `just test` is not asking for this leg, and running it
-    # anyway would surprise them.
+    # The gate's two self-tests (#86, #289), run OUTSIDE `run_leg` so their
+    # own planted descriptors are not inside the tree `fd-budget.sh` watches
+    # above. Running them under the gate would be the gate measuring itself.
+    #   - `fd-budget-script.test.ts` spawns ~780 descriptors via the
+    #     end-to-end children that drive `scripts/fd-budget.sh` over a real
+    #     child. Left inside, the leg measures peak 6158 / growth 3381.
+    #   - `cli-measured-tests.test.ts` ends with a proof that spawns a full
+    #     `bun test` child over a toy tree, which briefly opens hundreds of
+    #     module-graph fds inside the measured tree; left inside it is the
+    #     same self-measurement loop. Measured on CI (sorted file list,
+    #     this file included): peak 6158 / growth 3381, over the 1800
+    #     budget. Measured excluded: peak 5113 / growth 1580 (f6823d0's
+    #     clean CI run; both numbers reproduce because the sort order is
+    #     deterministic once the `./` prefix is in place).
+    # Only run them when no `{{ args }}` filter is set — a developer passing
+    # a path filter to `just test` is not asking for these legs, and running
+    # them anyway would surprise them.
     #
     # WALL-CLOCK BOUND. Wrapped in `timeout --signal=ABRT --kill-after=30s`
     # with a 180 s budget, the same tool and the same disposition as
-    # `run_leg`. The budget is sized against the cli leg's 540 s: this
-    # leg runs a single file with 20 tests that each spawn one short
-    # child, so its measured time is seconds not minutes; 180 s is 3x the
-    # worst case anyone has observed, the same safety ratio `run_leg`
-    # uses against measured leg times. An unbounded hang here would
-    # reproduce #74's dead-job failure mode on the single file this leg
-    # exists to run — the point of #74's ceilings was that no leg ever
-    # runs without one.
+    # `run_leg`. The budget is sized against the cli leg's 540 s: these
+    # two files together are one file of 20 fd-script tests plus seven
+    # ordering tests (one of which spawns a short bun child), so their
+    # measured time is seconds not minutes; 180 s is 3x the worst case
+    # observed, the same safety ratio `run_leg` uses against measured leg
+    # times. An unbounded hang here would reproduce #74's dead-job failure
+    # mode on the files this leg exists to run — the point of #74's
+    # ceilings was that no leg ever runs without one.
     if [ -z "{{ args }}" ]; then
-      printf '\njust test: === packages/cli:fd-budget-script (outside measured tree, #289) ===\n'
+      printf '\njust test: === packages/cli:gate-self-tests (outside measured tree, #289) ===\n'
       timeout --signal=ABRT --kill-after=30s "{{fd_budget_self_test_timeout}}s" \
-        bash -c 'cd packages/cli && bun test --timeout {{bun_test_timeout_ms}} test/serve/fd-budget-script.test.ts'
+        bash -c 'cd packages/cli && bun test --timeout {{bun_test_timeout_ms}} test/serve/fd-budget-script.test.ts test/serve/cli-measured-tests.test.ts'
     fi
     run_leg packages/review-core "{{test_leg_timeout_review_core}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- bash -c 'cd packages/review-core && bun test --timeout {{bun_test_timeout_ms}} {{ args }}'
     run_leg site/schemas "{{test_leg_timeout_schemas}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- bash -c 'cd site && bun test --timeout {{bun_test_timeout_ms}} src/content/schemas/ {{ args }}'
