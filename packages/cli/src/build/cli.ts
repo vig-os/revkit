@@ -12,6 +12,7 @@ import { runCheck, toCheckFiles } from "../check.ts";
 import { formatDiagnostic } from "../diagnostics.ts";
 import { walkForCheckables } from "../file-discovery.ts";
 import { findRepoRootByPackageJson } from "../repo-root.ts";
+import { AstroBuildSignalError } from "../review/build.ts";
 import { defaultConsumerDist, runPackagedBuild } from "./packaged.ts";
 
 /** Result shape aligned with the dispatcher's `CliResult`. */
@@ -19,6 +20,25 @@ export interface RunBuildResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  /** True when the astro child was terminated by a signal (an
+   * internal abort propagated through our AbortController, OR an
+   * external SIGKILL such as the host oom-killer) rather than
+   * exiting with a build diagnostic of its own. `revkit serve` uses
+   * this flag to decide how to persist `.revkit/start-failed.json`
+   * for a non-fault interruption (#251 round 5 (b)). Detection is
+   * TYPED: `spawnAstroBuild` throws `AstroBuildSignalError` on a
+   * signal kill and `runBuildCommand` sets this via `instanceof`,
+   * NEVER by matching the error message for the phrase (round 6
+   * BLOCKER). */
+  readonly signalTerminated?: boolean;
+  /** When `signalTerminated` is true, `true` iff our own
+   * AbortController fired (SIGINT/SIGTERM handled by `revkit serve`),
+   * `false` for an EXTERNAL signal (oom-killer SIGKILL, admin
+   * `kill -9`, a reaching process-group kill). Internal aborts are
+   * never persisted as a start-failure; external terminations get
+   * the signal-terminated record with its short backoff (round 6
+   * NIT 2). */
+  readonly signalAborted?: boolean;
 }
 
 /** Env `runBuildCommand` needs. */
@@ -26,6 +46,18 @@ export interface RunBuildEnv {
   readonly cwd: string;
   readonly version: string;
   readonly repoSlug: string;
+  /** AbortSignal threaded into `runPackagedBuild` so the astro
+   * child is killed on cancellation (#251 B1). `revkit serve`
+   * aborts this on SIGINT / SIGTERM; `revkit build` on its own
+   * leaves it unset. */
+  readonly signal?: AbortSignal;
+  /** Optional override for the astro output directory (#251 round
+   * 3). `revkit serve` passes a `.revkit/dist.staging-*` path so
+   * the cold build writes to a private staging dir, which serve
+   * atomically promotes to `.revkit/dist` after `check-dist`
+   * passes. Standalone `revkit build` leaves it unset and writes
+   * to the default `defaultConsumerDist` directly. */
+  readonly distOutDir?: string;
 }
 
 /** Parse args: `--dir <consumer-root>`, `--out <dist-dir>`,
@@ -118,7 +150,9 @@ export async function runBuildCommand(
   const distOutDir =
     parsed.parsed.out !== undefined
       ? resolvePath(env.cwd, parsed.parsed.out)
-      : defaultConsumerDist(consumerRoot);
+      : env.distOutDir !== undefined
+        ? env.distOutDir
+        : defaultConsumerDist(consumerRoot);
 
   const stdoutLines: string[] = [];
   stdoutLines.push(`revkit build: consumer=${prettyPath(env.cwd, consumerRoot)}`);
@@ -181,12 +215,29 @@ export async function runBuildCommand(
         consumerRoot,
         distOutDir,
         renderGuardManifestPath: renderGuardManifest,
+        ...(env.signal !== undefined ? { signal: env.signal } : {}),
       });
     } catch (error) {
+      const message = (error as Error).message;
+      // #251 round 6 BLOCKER: distinguish "astro failed" from
+      // "astro was killed" by TYPE, never by string-matching the
+      // error message. The old detector looked for "aborted by
+      // signal" / "terminated by signal" in `(error as Error).message`
+      // — but that message EMBEDS astro's stderr tail, so a genuine
+      // `exit 1` compile error that quoted the phrase was wrongly
+      // flagged as a signal kill. `spawnAstroBuild` now throws
+      // `AstroBuildSignalError` on a real signal (or our own abort),
+      // and a plain `Error` on a non-signal exit; `instanceof` is
+      // the only way the two branches are distinguished.
+      const signalResult =
+        error instanceof AstroBuildSignalError
+          ? { signalTerminated: true, signalAborted: error.aborted }
+          : {};
       return {
         exitCode: 1,
         stdout: stdoutLines.join("\n") + "\n",
-        stderr: `revkit build: astro build failed: ${(error as Error).message}\n`,
+        stderr: `revkit build: astro build failed: ${message}\n`,
+        ...signalResult,
       };
     }
     stdoutLines.push(`revkit build: astro ok — packaged site ${prettyPath(env.cwd, result.packagedSiteDir)}`);
