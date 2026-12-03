@@ -56,7 +56,7 @@ const CEILING = 8192;
 // descriptors inside the cli leg and the gate reported peak 9499 / growth 6022
 // against a budget of 1800 — this file was the leak it was written to detect.
 // Later, with the bursts shrunk, the ~780 descriptors the end-to-end children
-// still spawned inside the measured tree flipped growth from ~1630 to ~2300
+// still spawned inside the measured tree flipped growth from ~1600 to ~2300
 // depending on where bun's raw readdir order placed the file, which failed PRs
 // (#280, #283) that added no leak at all. The real fix was to take this file
 // out of the measured tree; the bursts below remain SMALL for a different
@@ -64,7 +64,7 @@ const CEILING = 8192;
 //
 // Every burst below is the SMALLEST that still drives its verdict past the
 // matching budget with margin, each is orders of magnitude under the cli leg's
-// own ~4450 peak / ~1630 CI growth, and the self-test's own `bun test` also
+// own ~4450 peak / ~1580 CI growth, and the self-test's own `bun test` also
 // has its own wall-clock budget to sit inside. It is not a budget enforced by
 // `fd-budget.sh` anymore, but a wall-clock one — a burst 10x larger changes
 // nothing about the verdict and costs seconds of real time per test.

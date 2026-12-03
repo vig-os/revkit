@@ -1,35 +1,63 @@
 #!/usr/bin/env bash
 # Run `bun test` for the measured `packages/cli` leg of `just test`.
 #
-# Issue #289. `bun test` with no positional argument walks `test/**/*.test.ts`
-# in raw readdir order, and the gate's own self-test
-# (`test/serve/fd-budget-script.test.ts`) spawns ~780 descriptors inside the
-# measured tree via its end-to-end children. When `readdir` places the self-test
-# late in the run the ~780 spike sits on top of the per-cycle #87 leak and
-# growth clears the 1800 budget; when it runs early, growth stays near the
-# steady value. A single unrelated `test/serve/` file (PRs #280, #283) can flip
-# that position, failing the gate without adding a leak.
+# Issue #289. On `bun 1.3.13`, `bun test <paths>` takes path arguments
+# IN TWO DIFFERENT MODES, decided by the shape of each argument:
 #
-# This script fixes order by passing bun test an explicit `LC_ALL=C`-sorted file
-# list and excludes `test/serve/fd-budget-script.test.ts` from it — the
-# justfile runs that self-test separately, OUTSIDE `fd-budget.sh`'s measured
-# tree. When developer `*args` are given to `just test`, they are passed
-# through to bun test and the exclusion is skipped (a developer running a
-# specific file is not asking for the full-leg ordering guard; the guard's
-# subject is CI's no-args run).
+#   - a bare path like `test/a.test.ts` is treated as a FILTER — `bun`
+#     still walks `test/**/*.test.ts` in raw readdir order, matches
+#     files against the filter, and runs the matches in readdir order.
+#   - a path with an explicit prefix like `./test/a.test.ts` (or a
+#     `test/**` glob that `bun` itself expands) is treated as a FILE,
+#     and `bun` runs the files in the input order.
+#
+# Verified locally on bun 1.3.13: `bun test t/a.test.ts t/b.test.ts
+# t/c.test.ts` ran b, a, c (the directory's readdir order) while
+# `bun test ./t/a.test.ts ./t/b.test.ts ./t/c.test.ts` ran a, b, c.
+# `packages/cli/test/serve/cli-measured-tests.test.ts` pins the
+# property end to end against a toy tree of 5 files whose readdir
+# order differs from sorted order.
+#
+# The gate's own self-test (`test/serve/fd-budget-script.test.ts`)
+# used to spawn ~780 descriptors inside the measured tree via its
+# end-to-end children. When `readdir` placed the self-test late in
+# the run the ~780 spike sat on top of the per-cycle #87 leak and
+# growth cleared the 1800 budget; when it ran early, growth stayed
+# near the steady value. A single unrelated `test/serve/` file (PRs
+# #280, #283) could flip that position, failing the gate without
+# adding a leak.
+#
+# This script fixes order by passing bun test an explicit
+# `LC_ALL=C`-sorted, `./`-PREFIXED file list and excludes
+# `./test/serve/fd-budget-script.test.ts` from it — the justfile
+# runs that self-test separately, OUTSIDE `fd-budget.sh`'s measured
+# tree. When developer `*args` are given to `just test`, they are
+# passed through to bun test and the exclusion is skipped (a
+# developer running a specific file is not asking for the full-leg
+# ordering guard; the guard's subject is CI's no-args run).
 #
 # Invoked by `justfile.project` as:
 #   ./scripts/cli-measured-tests.sh --timeout <ms> [<bun-test-args>...]
 #
-# All arguments after `--timeout <ms>` are forwarded to `bun test` verbatim.
+# All arguments after `--timeout <ms>` are forwarded to `bun test`
+# verbatim.
+#
+# `--root <dir>`, used only by `cli-measured-tests.test.ts`, points
+# the script at a toy `test/` tree so the end-to-end proof above can
+# run against a controlled fixture. It is not a user flag.
 set -euo pipefail
 
 timeout_ms=""
 print_files=0
+root=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --timeout)
       timeout_ms="${2:?--timeout needs a value}"
+      shift 2
+      ;;
+    --root)
+      root="${2:?--root needs a value}"
       shift 2
       ;;
     --print-files)
@@ -49,8 +77,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-cd "$(dirname "$0")/.."
-cd packages/cli
+if [ -n "$root" ]; then
+  cd "$root"
+else
+  cd "$(dirname "$0")/.."
+  cd packages/cli
+fi
 
 if [ "$print_files" -eq 0 ] && [ "$#" -gt 0 ]; then
   # Developer filter: pass straight through, no ordering guard.
@@ -61,11 +93,12 @@ if [ "$print_files" -eq 0 ] && [ "$#" -gt 0 ]; then
   fi
 fi
 
-# CI / no-args path: deterministic sorted file list, with the gate self-test
-# excluded (it is run separately, outside the measured tree).
+# CI / no-args path: deterministic sorted, `./`-prefixed file list, with
+# the gate self-test excluded (it is run separately, outside the measured
+# tree).
 mapfile -t files < <(
-  find test -type f -name "*.test.ts" \
-    ! -path "test/serve/fd-budget-script.test.ts" |
+  find ./test -type f -name "*.test.ts" \
+    ! -path "./test/serve/fd-budget-script.test.ts" |
     LC_ALL=C sort
 )
 
