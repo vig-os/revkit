@@ -70,8 +70,18 @@ export function encodeBootJson(record: AskRecord): string {
     .replace(new RegExp("\u2029", "g"), "\\u2029");
 }
 
-export function renderAskPage(record: AskRecord): string {
+/** `basePath` is the deployment's sub-path prefix (empty for a
+ * root deployment; e.g. `/review` under a reverse-proxied
+ * sub-path). Prepended to the bundled JS / CSS references so the
+ * browser fetches them from the correct absolute path under a
+ * sub-path deployment — the daemon's routing strips the prefix
+ * before dispatching to `handleAskAsset`, but the HTML must carry
+ * the right path for the browser to request. #245 part 1 round 4
+ * (same shape as the rail injector's base-aware tag output). */
+export function renderAskPage(record: AskRecord, basePath: string = ""): string {
   const boot = encodeBootJson(record);
+  const cssHref = `${basePath}${ASK_CSS_PATH}`;
+  const jsSrc = `${basePath}${ASK_JS_PATH}`;
   return [
     "<!doctype html>",
     '<html lang="en">',
@@ -79,12 +89,19 @@ export function renderAskPage(record: AskRecord): string {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     "<title>revkit — question</title>",
-    `<link rel="stylesheet" href="${ASK_CSS_PATH}">`,
+    `<link rel="stylesheet" href="${cssHref}">`,
+    // The one well-defined place (DECISION b from #245 part 1
+    // round 3): the rail/ask-page helper reads this meta to
+    // resolve API / SSE URLs at runtime against a sub-path.
+    // Empty-string base writes `content="/"`, which the helper
+    // treats as identity (byte-for-byte unchanged behaviour on
+    // the local daemon).
+    `<meta name="revkit-base" content="${basePath === "" ? "/" : `${basePath}/`}">`,
     "</head>",
     "<body>",
     '<div id="revkit-ask-mount"></div>',
     `<script id="revkit-ask-boot" type="application/json">${boot}</script>`,
-    `<script type="module" src="${ASK_JS_PATH}"></script>`,
+    `<script type="module" src="${jsSrc}"></script>`,
     "</body>",
     "</html>",
     "",

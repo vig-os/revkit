@@ -483,12 +483,12 @@ describe("#245 round 3 — reply / resolve / reopen / SSE end-to-end under /revi
   // been caught by the template-literal case
   // (`/api/threads/${id}/replies`).
   //
-  // ONE daemon shared across both tests (`beforeAll` / `afterAll`,
-  // not `beforeEach`) — a fresh listener per test costs ~1.5k
+  // ONE daemon serves this consolidated test (`beforeAll` /
+  // `afterAll`, not `beforeEach`) — a fresh listener costs ~1.5k
   // descriptors on the `fd-budget` growth meter the `just test`
-  // outer wrapper watches. Both tests here are read-mostly from
-  // the daemon's perspective (GET / POST on fake ids) and do not
-  // mutate cross-test state, so sharing is safe.
+  // outer wrapper watches, and the round-3 consolidation folded
+  // the create / reply / resolve / reopen / SSE-reconnect cases
+  // into one body for the same reason.
   let ctx: Ctx;
   beforeAll(async () => {
     ctx = await startSubPath("http://review.example.com/review", "review.example.com");

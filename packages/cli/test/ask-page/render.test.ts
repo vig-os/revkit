@@ -32,6 +32,21 @@ describe("renderAskPage — shell shape", () => {
     expect(html).toContain('<div id="revkit-ask-mount"></div>');
     // Boot JSON contains the id.
     expect(html).toContain('"id":"ask-1"');
+    // Round-4: the base meta tag is always present so the rail's
+    // helper reads a consistent value — root deployment carries
+    // `content="/"`, which the helper treats as identity.
+    expect(html).toContain('<meta name="revkit-base" content="/">');
+  });
+
+  test("basePath is prefixed onto the bundle refs under a sub-path deployment (#245 part 1 round 4)", () => {
+    const html = renderAskPage(baseRecord, "/review");
+    expect(html).toContain(`<script type="module" src="/review${ASK_JS_PATH}"></script>`);
+    expect(html).toContain(`<link rel="stylesheet" href="/review${ASK_CSS_PATH}">`);
+    expect(html).toContain('<meta name="revkit-base" content="/review/">');
+    // The un-prefixed form is NOT present — a browser on
+    // `/review/ask/<id>` would otherwise fetch the bundle from the
+    // wrong absolute URL.
+    expect(html).not.toContain(`<script type="module" src="${ASK_JS_PATH}"></script>`);
   });
 
   test("encodeBootJson escapes < / > / & so an agent-supplied title cannot terminate the boot tag or open HTML comments", () => {

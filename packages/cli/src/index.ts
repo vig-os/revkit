@@ -23,7 +23,7 @@ import { spawnGh } from "./gh-runner.ts";
 import { runEscalate } from "./escalate.ts";
 import { findRepoRootByPackageJson } from "./repo-root.ts";
 import { runServeCommand } from "./serve/cli.ts";
-import { runBuildCommand } from "./build/cli.ts";
+import { normaliseBuildBaseArg, runBuildCommand } from "./build/cli.ts";
 import { runMcpCommand } from "./mcp/cli.ts";
 import { runOpenCommand } from "./open-cli.ts";
 import { runReviewCommand, defaultReviewEnv } from "./review/cli.ts";
@@ -45,7 +45,7 @@ Usage:
   revkit [--version | -v]
   revkit [--help | -h]
   revkit check [--staged | <paths...>] [--online]
-  revkit check-dist <dist-dir> [--print-hashes]
+  revkit check-dist <dist-dir> [--print-hashes] [--base <path>]
   revkit escalate "<need>"
   revkit build [--dir <path>] [--out <path>] [--base <path>]
   revkit serve [--dir <path>] [--port <n>] [--no-auto-build]
@@ -467,16 +467,31 @@ function runCheckDistCommand(
   env: DispatchEnv,
 ): CliResult {
   let printHashes = false;
+  let basePathRaw: string | undefined;
   const positional: string[] = [];
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
     if (arg === "--print-hashes") printHashes = true;
-    else if (arg.startsWith("--")) {
+    else if (arg === "--base") {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        return {
+          stdout: "",
+          stderr: `revkit check-dist: --base requires a value (e.g. '/review')\n${HELP}`,
+          exitCode: ExitCode.usage,
+        };
+      }
+      basePathRaw = next;
+      i++;
+    } else if (arg?.startsWith("--base=")) {
+      basePathRaw = arg.slice("--base=".length);
+    } else if (arg?.startsWith("--")) {
       return {
         stdout: "",
         stderr: `revkit check-dist: unknown flag '${arg}'\n${HELP}`,
         exitCode: ExitCode.usage,
       };
-    } else positional.push(arg);
+    } else if (arg !== undefined) positional.push(arg);
   }
   if (positional.length !== 1 || positional[0] === undefined) {
     return {
@@ -484,6 +499,14 @@ function runCheckDistCommand(
       stderr: `revkit check-dist: expected exactly one <dist-dir> argument\n${HELP}`,
       exitCode: ExitCode.usage,
     };
+  }
+  let basePath = "";
+  if (basePathRaw !== undefined) {
+    const parsed = normaliseBuildBaseArg(basePathRaw);
+    if (!parsed.ok) {
+      return { stdout: "", stderr: `${parsed.message}\n`, exitCode: ExitCode.usage };
+    }
+    basePath = parsed.value;
   }
   const distDir = resolvePath(env.cwd, positional[0]);
   if (printHashes) {
@@ -494,7 +517,7 @@ function runCheckDistCommand(
     }
     return { stdout: `${lines.sort().join("\n")}\n`, stderr: "", exitCode: ExitCode.ok };
   }
-  const diagnostics = checkDistDirectory(distDir);
+  const diagnostics = checkDistDirectory(distDir, basePath);
   const lines = diagnostics.map(formatDiagnostic);
   return {
     stdout: lines.length > 0 ? `${lines.join("\n")}\n` : "",

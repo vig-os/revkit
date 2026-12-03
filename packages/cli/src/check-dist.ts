@@ -57,8 +57,13 @@ const GLOBAL_ATTR_NAMES: ReadonlySet<string> = new Set(
     .map((name) => name.toLowerCase()),
 );
 
-/** Every script src must start with `/_astro/` (Astro's chunk dir). */
-const ALLOWED_SCRIPT_SRC_PREFIX = "/_astro/";
+/** Path segment Astro emits chunks under. Combined with the build's
+ * base to form the full allowlisted prefix. Under a sub-path
+ * deployment (`revkit build --base /review`) Astro emits
+ * `<script type="module" src="/review/_astro/page.*.js">`; without
+ * the base-aware prefix the output gate would refuse its own build.
+ * #245 part 1 round 4 blocker 1. */
+const ASTRO_CHUNK_DIR = "/_astro/";
 
 /** URL attributes the DOM walk scheme-checks. */
 const URL_ATTRS_HTML: ReadonlySet<string> = new Set([
@@ -270,19 +275,34 @@ export function decodeUntilStable(input: string, maxRounds: number = 8): string 
   throw new Error(`percent-encoding did not stabilise after ${maxRounds} rounds in ${JSON.stringify(input)}`);
 }
 
+/** Compose the script-src allowlist prefix for the configured
+ * build base. Root deployment (`""` or `/`): `/_astro/`. Sub-path
+ * deployment (`/review`): `/review/_astro/`. Shared with the
+ * build CLI's `--base` plumbing so a drift between the two shows
+ * up as a build-time refusal, not a silent policy relaxation. */
+export function composeScriptSrcPrefix(basePath: string): string {
+  if (basePath === "" || basePath === "/") return ASTRO_CHUNK_DIR;
+  // `basePath` is pre-normalised by `normaliseBuildBaseArg` /
+  // `normaliseBasePath` — leading `/`, no trailing `/` — so a
+  // simple concatenation is correct and does not widen the prefix.
+  return `${basePath}${ASTRO_CHUNK_DIR}`;
+}
+
 /** Script src path normalization: refuse `..` segments (a `..` in
  * `/_astro/../evil.js` would still start with the allowed prefix
  * but escape the chunk directory at request time). Percent-decode
- * first so `%2e%2e` and `%252e%252e` (nested) are also caught. */
-function scriptSrcRefusal(src: string): string | null {
+ * first so `%2e%2e` and `%252e%252e` (nested) are also caught.
+ *
+ * `allowedPrefix` is base-aware — see `composeScriptSrcPrefix`. */
+function scriptSrcRefusal(src: string, allowedPrefix: string): string | null {
   let decoded: string;
   try {
     decoded = decodeUntilStable(src);
   } catch (error) {
     return `refused <script src=${JSON.stringify(src)}> — ${(error as Error).message}.`;
   }
-  if (!decoded.startsWith(ALLOWED_SCRIPT_SRC_PREFIX)) {
-    return `refused <script src=${JSON.stringify(src)}> — script sources must be under ${JSON.stringify(ALLOWED_SCRIPT_SRC_PREFIX)} (decoded: ${JSON.stringify(decoded)}).`;
+  if (!decoded.startsWith(allowedPrefix)) {
+    return `refused <script src=${JSON.stringify(src)}> — script sources must be under ${JSON.stringify(allowedPrefix)} (decoded: ${JSON.stringify(decoded)}).`;
   }
   const segments = decoded.split("/");
   if (segments.some((s) => s === "..")) {
@@ -449,9 +469,18 @@ function forEachElement(node: ParseTreeNode, visit: (el: ParseTreeNode) => void)
   if (node.content !== undefined) forEachElement(node.content, visit);
 }
 
-/** Scan one parsed document. */
-export function scanDocument(document: ParseTreeNode, reportPath: string): CheckDistFinding[] {
+/** Scan one parsed document. `basePath` is the build's `--base`
+ * prefix (empty for root deployments); it widens the script-src
+ * allowlist from `/_astro/` to `${basePath}/_astro/` so Astro's
+ * own emitted `<script src="/review/_astro/…">` passes the gate
+ * on a sub-path build (#245 part 1 round 4 blocker 1). */
+export function scanDocument(
+  document: ParseTreeNode,
+  reportPath: string,
+  basePath: string = "",
+): CheckDistFinding[] {
   const findings: CheckDistFinding[] = [];
+  const scriptSrcPrefix = composeScriptSrcPrefix(basePath);
   forEachElement(document, (element) => {
     const rawTag = element.tagName ?? "";
     const tagName = rawTag.toLowerCase();
@@ -595,7 +624,7 @@ export function scanDocument(document: ParseTreeNode, reportPath: string): Check
     if (tagName === "script") {
       const src = getAttr(element.attrs ?? [], "src");
       if (src.length > 0) {
-        const refusal = scriptSrcRefusal(src);
+        const refusal = scriptSrcRefusal(src, scriptSrcPrefix);
         if (refusal !== null) findings.push({ file: reportPath, message: refusal });
       } else {
         // Concatenate every text child (parse5 does not merge them).
@@ -619,8 +648,11 @@ export function scanDocument(document: ParseTreeNode, reportPath: string): Check
   return findings;
 }
 
-/** Run check over every `.html` file under `distDir`. */
-export function checkDistDirectory(distDir: string): Diagnostic[] {
+/** Run check over every `.html` file under `distDir`. `basePath`
+ * widens the script-src allowlist for a sub-path build (empty
+ * string by default — root deployment, byte-for-byte unchanged
+ * behaviour). #245 part 1 round 4 blocker 1. */
+export function checkDistDirectory(distDir: string, basePath: string = ""): Diagnostic[] {
   const findings: Diagnostic[] = [];
   for (const absolute of walkHtml(distDir)) {
     let html: string;
@@ -636,7 +668,7 @@ export function checkDistDirectory(distDir: string): Diagnostic[] {
       continue;
     }
     const doc = parse5Parse(html) as unknown as ParseTreeNode;
-    for (const finding of scanDocument(doc, relative(distDir, absolute))) {
+    for (const finding of scanDocument(doc, relative(distDir, absolute), basePath)) {
       findings.push({
         file: finding.file,
         line: 0,

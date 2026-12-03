@@ -136,10 +136,19 @@ row on the [FEATURE-MATRIX](../FEATURE-MATRIX.md) can flip to `shipped`.
 
 ### 5.1 What ships
 
-- **`revkit build [--dir <root>] [--out <path>]`** — renders the consumer's `docs/` (plus `vocab/`, `plots/`)
-  through revkit's PACKAGED Astro/Starlight site. Invokes the packaged `node_modules/.bin/astro` by
-  ABSOLUTE PATH (no `bunx`, no `npx`, no PATH lookup). Runs `revkit check` first (authoring guards)
-  and `revkit check-dist` after (ADR-0012 output-gate). Output at `<consumer>/.revkit/dist/`.
+- **`revkit build [--dir <root>] [--out <path>] [--base <path>]`** — renders the consumer's `docs/`
+  (plus `vocab/`, `plots/`) through revkit's PACKAGED Astro/Starlight site. Invokes the packaged
+  `node_modules/.bin/astro` by ABSOLUTE PATH (no `bunx`, no `npx`, no PATH lookup). Runs `revkit check`
+  first (authoring guards) and `revkit check-dist` after (ADR-0012 output-gate). Output at
+  `<consumer>/.revkit/dist/`.
+  `--base <path>` is the sub-path prefix for a reverse-proxied deployment (ADR-0026 §"Plain Linux
+  host / VM", #245). Astro emits every page / asset href with the prefix at BUILD time, the
+  Starlight head entry stamps `<meta name="revkit-base" content="<path>/">`, and the rail resolves
+  API / SSE / asset URLs against that meta at runtime. The value must start with `/`, contain only
+  ASCII letters, digits, `-`, `_`, `.`, `~`, `/`, and reject protocol-relative `//host`, `.` / `..`
+  / empty segments, NUL and control characters. Example: `--base /review` under a public origin of
+  `https://example.com/review`. The default (`/`) is the root deployment the local daemon serves,
+  byte-for-byte unchanged.
 - **A shared safe-build primitive.** `packages/cli/src/review/build.ts` now exports `spawnAstroBuild`,
   a low-level spawn wrapper with the env allowlist, the token denylist, the per-build `HOME` / `TMPDIR`
   scratch, the `--outDir` pass-through and the deny of every CI-shape variable. Both `runSafeBuild`

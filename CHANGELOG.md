@@ -25,8 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `/review/review`. The new shape:
     - `revkit build --base /review` sets Astro's `base`, so every page / asset href is emitted PREFIXED at
       build time. The CLI normalises the argument (strips trailing slashes; `/` collapses to empty).
-    - The Starlight layout stamps `<meta name="revkit-base" content="/review/">` into the HTML once — the ONE
-      well-defined place the base lives in a served page.
+    - The Starlight head entry stamps `<meta name="revkit-base" content="…/">` into every HTML page — the ONE
+      well-defined place the base lives in a served page. Every build stamps it: a root deployment carries
+      `content="/"` (the rail's `revkitUrl` treats that as identity), and a sub-path deployment carries the
+      configured prefix.
     - The rail (and the ask-page bundle) now opens EVERY URL through a single `revkitUrl(path)` helper
       (`packages/cli/src/rail/url.ts`) that resolves `path` against the meta at mount; a missing meta falls
       back to `/` (local daemon, byte-for-byte unchanged behaviour).
@@ -34,11 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       `injectRail` appends (the ONE place the serve path knows a path-aware URL); it NEVER rewrites bodies.
       `prefixAbsolutePaths` is deleted.
     - CSP inline-script hashes stay valid because nothing is rewritten after the build, and the local
-      daemon's observable behaviour is unchanged (empty basePath, no meta, identical URLs).
-    - A static check (`packages/cli/test/rail/url.test.ts`) refuses any root-absolute `/api`, `/events`,
-      `/-/` literal in the built rail bundle outside `revkitUrl`'s own call sites, so a future contributor
-      who types `fetch("/api/…")` without going through the helper fails `bun test` rather than a
-      reverse-proxied deployment.
+      daemon's observable behaviour is unchanged (empty basePath, `<meta revkit-base content="/">` is a
+      no-op through `revkitUrl`, identical API / SSE / asset URLs).
+    - A static check (`packages/cli/test/rail/url.test.ts`) walks the TypeScript AST of every rail /
+      ask-page client SOURCE and refuses any root-absolute `/api`, `/events` or `/-/` literal outside
+      `revkitUrl`'s own call sites — covering template-literal interpolations, `"/" + "api"` concatenations
+      and `notrevkitUrl(` lookalikes the round-3 regex scan missed. The scan reads source (not the built
+      bundle) because `Bun.build` renames `revkitUrl` to a single-character identifier; a parallel scan
+      over `site/astro.config.mjs` refuses bare `/_…` or `/-/…` literals in head entries.
   - **Transport peer address flows end-to-end, and fails closed when the transport cannot name a peer.**
     `IdentityResolver.resolve(request, peer?)` carries the peer. The daemon derives it from `Bun.serve`'s
     `requestIP` and passes it on every call. `createAuthProviderIdentityResolver` uses the passed-in peer first
@@ -60,6 +65,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     The local daemon's emitted CSP is byte-for-byte unchanged (the loopback policy exposes the two loopback
     aliases and the ws:// twins); the host target's CSP now names the configured origin + its ws(s)://
     twin, so a reverse-proxied reviewer does not have their own CSP refuse the rail bundle.
+  - **Round-4 blockers and NITs.** The round-3 hand-written HTML fixture hid two blockers that a real
+    `revkit build --base /review` surfaces, both closed here. `check-dist` now takes the build's base
+    and widens the `<script src=…>` allowlist from `/_astro/` to `${basePath}/_astro/`, so Astro's own
+    emitted chunks pass the output gate under a sub-path deployment — a `revkit build --base` self-refusal
+    regression. `site/astro.config.mjs`'s KaTeX head entry (`/_katex/katex.min.css`) now carries the
+    build's base, so math pages render correctly under a sub-path; a parallel site-config scan in
+    `url.test.ts` refuses bare `/_…` / `/-/…` literals in head entries. `--base` validation (CLI and the
+    runtime env read in `site/src/lib/consumer-root.ts::normaliseBasePath`) rejects protocol-relative
+    `//host`, `..` / `.` / empty segments, NUL / control characters and every character outside a narrow
+    ASCII allowlist. `revkitUrl` drops its "already prefixed" idempotence heuristic — callers always pass
+    unprefixed paths, and a sub-path unit test pins the resolver. The daemon's transport-peer derivation is
+    extracted into `deriveTransportPeer` so a unit test reaches the `requestIP === null` fallback without a
+    `StartDaemonOptions.peer` override (the mutant the round-3 suite left alive). A new CI-run e2e under
+    `packages/cli/test/build/packaged-e2e.test.ts` runs a real `revkit build --base /review` against a
+    minimal consumer and asserts `/review/_astro/`, `/review/_katex/`, and the base meta tag all travel
+    through as prefixed.
 
 - **`AuthProvider` interface in `@revkit/review-core`, plus the `none` and `trusted-proxy` providers**
   ([#244](https://github.com/vig-os/revkit/issues/244))

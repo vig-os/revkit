@@ -190,11 +190,18 @@ export default defineConfig({
         // `bun run build` runs as `prebuild`. No client JS: math is
         // rendered to HTML at build by `rehype-katex` (ADR-0001, C5) and
         // this CSS + fonts is all the browser needs to display it.
+        //
+        // The href carries the deployment's base path — Starlight
+        // does NOT rewrite raw hrefs inside a `head` entry (it only
+        // rewrites its own navigation / sidebar links), so a
+        // sub-path build would otherwise point math pages at a
+        // stylesheet that is not served (#245 part 1 round 4
+        // blocker 2).
         {
           tag: "link",
           attrs: {
             rel: "stylesheet",
-            href: "/_katex/katex.min.css",
+            href: `${BASE_PATH}/_katex/katex.min.css`,
           },
         },
         // Build-time base-path advertisement (#245 part 1 round 3,

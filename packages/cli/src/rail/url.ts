@@ -30,11 +30,16 @@
 // caller used a template literal.
 //
 // **Static check (ADR-0026 compliance net).** A test under
-// `packages/cli/test/rail/url.test.ts` reads the built rail bundle
-// and refuses any root-absolute API, SSE or asset path outside the
-// helper's own source, so a future contributor who typed
-// `fetch("/api/…")` without going through `revkitUrl` is caught at
-// `bun test` rather than on a reverse-proxy deployment.
+// `packages/cli/test/rail/url.test.ts` walks the TypeScript AST of
+// every rail / ask-page client source and refuses any root-absolute
+// API, SSE or asset path outside the helper's own call sites. A
+// future contributor who typed `fetch("/api/…")` without going
+// through `revkitUrl`, or who concatenated `"/" + "api"` to evade
+// a literal-string grep, is caught at `bun test` rather than on a
+// reverse-proxy deployment. The scan reads SOURCE (not the built
+// bundle) because `Bun.build` renames `revkitUrl` to a single-
+// character identifier, after which the "function name before the
+// literal" pattern is unstable. #245 part 1 round 4 NIT 3.
 
 /** `name` of the `<meta>` the layout stamps with the deployment's
  * base path at build time. Mirrors `BASE_META_NAME` in
@@ -91,9 +96,15 @@ const CACHED_BASE: string = readBaseMeta();
  * returned unchanged, so a fully qualified `https://…` URL or a
  * protocol-relative `//cdn` is passed through verbatim.
  *
- * Idempotent: a `path` that already starts with the base is left
- * alone, which matters for a page that carries both revkit-emitted
- * links (`/review/foo`) and rail-constructed URLs. */
+ * **Not idempotent.** Callers always pass UNPREFIXED paths — the
+ * static source scan in `test/rail/url.test.ts` refuses any
+ * `revkitUrl(revkitUrl(...))` double-wrap by walking every call
+ * site in the rail / ask-page sources. Round-4 review NIT 2:
+ * the old "already prefixed" heuristic swallowed the sub-path
+ * `/api/...` literal when the base happened to be `/api/`, so a
+ * caller that passed `/api/threads` under `base=/api` would get
+ * the literal back un-prefixed. Removing the heuristic makes the
+ * rule one-line: "every caller passes an unprefixed path". */
 export function revkitUrl(path: string): string {
   if (path.length === 0 || !path.startsWith("/") || path.startsWith("//")) {
     return path;
@@ -102,8 +113,5 @@ export function revkitUrl(path: string): string {
   // identity returns the input unchanged. The host-sub-path case
   // strips the leading `/` and concatenates once.
   if (CACHED_BASE === DEFAULT_BASE) return path;
-  // Idempotent: a caller that passed `/review/api/foo` by accident
-  // (e.g. because they already called `revkitUrl` once) is handled.
-  if (path === CACHED_BASE.slice(0, -1) || path.startsWith(CACHED_BASE)) return path;
   return CACHED_BASE + path.slice(1);
 }

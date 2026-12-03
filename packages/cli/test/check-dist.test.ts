@@ -209,6 +209,51 @@ describe("check-dist — scripts", () => {
     expect(findings.some((f) => f.message.includes("/_astro/"))).toBe(true);
   });
 
+  test("<script src=\"/_astro/…\"> is accepted on a root build but refused on a sub-path build without the prefix (#245 part 1 round 4 blocker 1)", () => {
+    const html = `<!doctype html><html><body>
+      <script src="/_astro/page.abc.js"></script>
+    </body></html>`;
+    const doc = parse5Parse(html);
+    // Root build: passes (empty basePath).
+    expect(scanDocument(doc as unknown as Parameters<typeof scanDocument>[0], "index.html", "")).toEqual([]);
+    // Sub-path build: refused because the src is missing the `/review` prefix.
+    const subPathFindings = scanDocument(
+      doc as unknown as Parameters<typeof scanDocument>[0],
+      "index.html",
+      "/review",
+    );
+    expect(subPathFindings.some((f) => f.message.includes("/review/_astro/"))).toBe(true);
+  });
+
+  test("<script src=\"/review/_astro/…\"> is accepted when the build's base is `/review`", () => {
+    const html = `<!doctype html><html><body>
+      <script src="/review/_astro/page.abc.js"></script>
+    </body></html>`;
+    const doc = parse5Parse(html);
+    // Sub-path build: Astro-emitted chunk under the prefix passes.
+    expect(scanDocument(doc as unknown as Parameters<typeof scanDocument>[0], "index.html", "/review")).toEqual([]);
+    // Root build: a prefixed URL leaks into the output and is REFUSED.
+    const findings = scanDocument(
+      doc as unknown as Parameters<typeof scanDocument>[0],
+      "index.html",
+      "",
+    );
+    expect(findings.length).toBeGreaterThan(0);
+  });
+
+  test("traversal still refused on a sub-path build (`/review/_astro/../evil.js`)", () => {
+    const html = `<!doctype html><html><body>
+      <script src="/review/_astro/../evil.js"></script>
+    </body></html>`;
+    const doc = parse5Parse(html);
+    const findings = scanDocument(
+      doc as unknown as Parameters<typeof scanDocument>[0],
+      "index.html",
+      "/review",
+    );
+    expect(findings.some((f) => f.message.includes("path traversal"))).toBe(true);
+  });
+
   test("inline <script> whose hash is off-list refused", () => {
     const html = `<!doctype html><html><body>
       <script>alert(1)</script>

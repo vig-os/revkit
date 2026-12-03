@@ -77,10 +77,32 @@ export function readBasePath(): string {
   return normaliseBasePath(raw);
 }
 
+/** Characters a `REVKIT_BASE_PATH` value may contain — the same
+ * narrow set `revkit build --base` accepts (see
+ * `packages/cli/src/build/cli.ts::BASE_ALLOWED_CODES`). Duplicated
+ * here because this file ships to the browser via the astro
+ * config and may not import from the CLI package; a unit test
+ * (`normalise-base-path.test.ts`) pins the two sets equal. */
+const BASE_ALLOWED_CODES: ReadonlySet<number> = (() => {
+  const out = new Set<number>();
+  for (let c = 0x30; c <= 0x39; c++) out.add(c);
+  for (let c = 0x41; c <= 0x5a; c++) out.add(c);
+  for (let c = 0x61; c <= 0x7a; c++) out.add(c);
+  for (const ch of "-._~/") out.add(ch.charCodeAt(0));
+  return out;
+})();
+
 /** Canonicalise a user-supplied base path. Shared with
  * `revkit build --base` so the CLI and the astro config agree on
  * one shape. Exported from the site lib because it has no node:*
- * dependency and both consumers can import it. */
+ * dependency and both consumers can import it.
+ *
+ * The CLI's `normaliseBuildBaseArg` is the primary validator (the
+ * operator sees its message first). This runtime path exists for
+ * drifted env writes and defends against the same classes: a
+ * protocol-relative `//host`, `..` / `.` / empty segments, NUL /
+ * control characters, and any character outside the narrow
+ * allowlist. #245 part 1 round 4 NIT 1. */
 export function normaliseBasePath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed === "/") return "";
@@ -89,9 +111,43 @@ export function normaliseBasePath(raw: string): string {
       `REVKIT_BASE_PATH must start with '/' (got ${JSON.stringify(raw)}). Example: '/review'.`,
     );
   }
-  // Strip any run of trailing slashes so `/review/` and `/review`
-  // collapse to one canonical value.
-  return trimmed.replace(/\/+$/u, "");
+  if (trimmed.startsWith("//")) {
+    throw new Error(
+      `REVKIT_BASE_PATH must not start with '//' (protocol-relative) (got ${JSON.stringify(raw)}). Example: '/review'.`,
+    );
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (!BASE_ALLOWED_CODES.has(code)) {
+      throw new Error(
+        `REVKIT_BASE_PATH contains a disallowed character ${JSON.stringify(String.fromCharCode(code))} at offset ${i} (got ${JSON.stringify(raw)}).`,
+      );
+    }
+  }
+  // Strip trailing slashes without a regex (CodeQL flags
+  // `/\/+$/u` on operator-controlled input as polynomial even when
+  // anchored). A plain-loop trim is linear in the trailing-slash
+  // run length and keeps the scanner's SARIF clean. The CLI's
+  // `normaliseBuildBaseArg` already uses this shape.
+  let out = trimmed;
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  // Reject `..`, `.`, and empty segments — the same closure the
+  // CLI applies.
+  const segments = out.split("/");
+  for (let i = 1; i < segments.length; i++) {
+    const segment = segments[i];
+    if (segment === undefined || segment === "") {
+      throw new Error(
+        `REVKIT_BASE_PATH must not contain an empty segment (got ${JSON.stringify(raw)}).`,
+      );
+    }
+    if (segment === "." || segment === "..") {
+      throw new Error(
+        `REVKIT_BASE_PATH must not contain '.' or '..' segments (got ${JSON.stringify(raw)}).`,
+      );
+    }
+  }
+  return out;
 }
 
 /** The value to stamp into `<meta name="revkit-base" content="…">`

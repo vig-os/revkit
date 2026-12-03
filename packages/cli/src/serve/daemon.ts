@@ -81,6 +81,7 @@ import { contentTypeForExtension } from "./mime.ts";
 import { promotionAtSeq, threadLifecycleIntents } from "./promotion-provenance.ts";
 import { guardPendingPromotionDestination, guardPromotionDestination, guardPromotionReview } from "./promotion-review-guard.ts";
 import { isUnchangedSyncFailure } from "./sync-failure.ts";
+import { deriveTransportPeer } from "./transport-peer.ts";
 import { createAsyncMutex } from "./review-operation-mutex.ts";
 import {
   AuthState,
@@ -2139,16 +2140,12 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonHa
   function peerFor(request: Request): AuthRequestPeer | undefined {
     const custom = options.peer;
     if (custom !== undefined) return custom(request, server);
-    try {
-      const ip = server.requestIP(request);
-      if (ip !== null && typeof ip === "object" && "address" in ip) {
-        return { transport: "tcp", address: ip.address };
-      }
-    } catch {
-      // Fall through — the resolver's no-peer path is the right
-      // answer when the transport cannot name a peer.
-    }
-    return undefined;
+    // Pure derivation extracted so a unit test can reach the
+    // `requestIP === null` fallback WITHOUT a `StartDaemonOptions
+    // .peer` override (#245 part 1 round 4 NIT 4 — the mutant that
+    // flipped the `ip !== null` guard survived the round-3 suite
+    // because every negative test went through the override).
+    return deriveTransportPeer(server, request);
   }
 
   /** Short helper that turns an `IdentityResolution` refusal into the
@@ -4353,10 +4350,14 @@ export async function startDaemon(options: StartDaemonOptions): Promise<DaemonHa
     if (record === undefined) {
       return withHygiene(new Response("Not Found", { status: 404 }), "text", "text/plain; charset=utf-8");
     }
-    const html = renderAskPage(record);
+    const html = renderAskPage(record, guardPolicy.basePath);
     // `/-/ask.js` is added to `script-src` ONLY on this response —
     // no other HTML page allowlists the ask bundle path (PR #52
-    // review). See `headers.ts::buildCspHeader`.
+    // review). See `headers.ts::buildCspHeader`. The base-path
+    // plumbing above prefixes the bundle refs in the HTML, and the
+    // dispatcher already strips the prefix before routing on to
+    // `handleAskAsset`, so a sub-path browser fetches from the
+    // right absolute path without the daemon rewriting the body.
     return withHygiene(
       new Response(html, { status: 200 }),
       "html",

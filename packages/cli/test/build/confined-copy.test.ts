@@ -126,10 +126,63 @@ describe("parseBuildArgs — no `--skip-check` bypass any more", () => {
 
     const withQuery = parseBuildArgs(["--base", "/review?a=1"]);
     expect(withQuery.ok).toBe(false);
-    if (!withQuery.ok) expect(withQuery.message).toContain("plain path");
+    if (!withQuery.ok) expect(withQuery.message).toContain("disallowed character");
 
     const needsValue = parseBuildArgs(["--base"]);
     expect(needsValue.ok).toBe(false);
     if (!needsValue.ok) expect(needsValue.message).toContain("requires a value");
+  });
+
+  // Round-4 review NIT 1: the validator refuses every unsafe
+  // shape, one case at a time. A single table covers the classes
+  // the round-4 brief called out.
+  test("`--base` strict validation — protocol-relative, dot segments, empty segments, NUL / control, unsafe chars", () => {
+    type Case = { raw: string; needle: string };
+    const cases: readonly Case[] = [
+      // Protocol-relative — would route cross-origin on `new URL`.
+      { raw: "//host", needle: "protocol-relative" },
+      { raw: "//evil.example", needle: "protocol-relative" },
+      // `..` / `.` segments.
+      { raw: "/review/..", needle: "'.' or '..' segments" },
+      { raw: "/review/../other", needle: "'.' or '..' segments" },
+      { raw: "/./review", needle: "'.' or '..' segments" },
+      // Empty segment (`/a//b`).
+      { raw: "/a//b", needle: "empty segment" },
+      // NUL and ASCII control characters.
+      { raw: "/review\u0000", needle: "disallowed character" },
+      { raw: "/review\u0001", needle: "disallowed character" },
+      { raw: "/review\u007f", needle: "disallowed character" },
+      // Characters outside the narrow allowlist (sub-delims,
+      // non-ASCII, whitespace).
+      { raw: "/review!", needle: "disallowed character" },
+      { raw: "/review*", needle: "disallowed character" },
+      { raw: "/review%20x", needle: "disallowed character" },
+      { raw: "/review:1", needle: "disallowed character" },
+      { raw: "/review@host", needle: "disallowed character" },
+      { raw: "/rev iew", needle: "disallowed character" },
+      { raw: "/revkité", needle: "disallowed character" },
+      { raw: "/review?x", needle: "disallowed character" },
+      { raw: "/review#frag", needle: "disallowed character" },
+    ];
+    for (const { raw, needle } of cases) {
+      const out = parseBuildArgs(["--base", raw]);
+      expect(out.ok, `expected refusal for ${JSON.stringify(raw)}`).toBe(false);
+      if (!out.ok) {
+        expect(out.message, `expected ${JSON.stringify(needle)} in refusal for ${JSON.stringify(raw)}`)
+          .toContain(needle);
+      }
+    }
+  });
+
+  test("`--base` accepts the safe charset (letters, digits, '-', '_', '.', '~') and normalises trailing slashes", () => {
+    for (const ok of ["/review", "/Review-1", "/r_e.v~k.it", "/a/b/c", "/a/b/c/"]) {
+      const parsed = parseBuildArgs(["--base", ok]);
+      expect(parsed.ok, `expected accept for ${JSON.stringify(ok)}`).toBe(true);
+      if (parsed.ok) {
+        // Normalised shape: leading '/', no trailing '/'.
+        expect(parsed.parsed.basePath.startsWith("/")).toBe(true);
+        expect(parsed.parsed.basePath.endsWith("/")).toBe(false);
+      }
+    }
   });
 });
