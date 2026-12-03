@@ -105,6 +105,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP cold-start no longer spawns duplicate daemons during a slow auto-build**
   ([#251](https://github.com/vig-os/revkit/issues/251),
   [#212](https://github.com/vig-os/revkit/issues/212))
+  - **Round 6: typed signal classification, unknown-fingerprint
+    records and a signal-termination backoff.** The
+    signal-vs-exit classification in `revkit build` and `revkit
+    serve` no longer searches the error message for
+    `"terminated by signal"` / `"aborted by signal"` (that message
+    EMBEDS astro's stderr tail, so a genuine `exit 1` compile
+    error that quoted the phrase was wrongly flagged signal-
+    terminated and no start-failure record was written). A new
+    typed `AstroBuildSignalError` (in `packages/cli/src/review/build.ts`)
+    is the signal discriminator; callers branch on `instanceof`,
+    and `RunBuildResult` carries `signalTerminated` + `signalAborted`
+    explicit TYPED fields.
+    When `computeInputFingerprint` cannot produce a listing (a
+    `.git` gitlink pointing at a missing gitdir, a corrupt
+    index), the record is persisted with an explicit
+    `inputs: { fingerprintUnknown: true }` instead of the
+    round-5 empty-string sentinel that `readStartFailure`
+    silently dropped. `ensureDaemon` clears such a record and
+    allows ONE respawn per call, surfacing the stored reason if
+    the respawn also times out — so the agent sees WHY the
+    previous serve could not fingerprint its inputs, not a bare
+    transport error.
+    An EXTERNAL signal termination (oom-killer SIGKILL, admin
+    `kill -9`) now records `stage: "signal-terminated"` with a
+    `SIGNAL_TERMINATION_BACKOFF_MS` (60 s) time-based backoff —
+    `ensureDaemon` surfaces the stored reason while inside the
+    window and clears the record afterwards, so a repeating
+    oom-killer does not rebuild on every tool call. An INTERNAL
+    abort (our own AbortController) is still never persisted.
+    `git ls-files` output is no longer `.split(/[/\\]+/)`-normalised —
+    git emits POSIX forward slashes, and the old split mangled
+    a legitimate `docs/back\slash.mdx` into
+    `docs/back/slash.mdx` (lstat missed it; size changes were
+    invisible to the hash).
   - `revkit serve` now takes `.revkit/daemon.lock` BEFORE the cold-start
     auto-build (`packages/cli/src/serve/cli.ts`). While the build runs,
     `.revkit/serve.json` carries a `status: "starting"` record with the

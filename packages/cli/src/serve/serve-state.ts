@@ -618,16 +618,26 @@ export function findRunningOrStartingDaemon(repoRoot: string): ServeState | unde
 // The manual escape (`revkit serve` directly, or `rm
 // .revkit/start-failed.json`) is documented in SKILL.md.
 
-/** Shape written to `.revkit/start-failed.json` (#251 N1, round 3).
+/** Shape written to `.revkit/start-failed.json` (#251 N1, round 3,
+ * round 6).
  *
- * `stage` is EXCLUSIVELY a genuine failure: a non-zero build exit,
- * a `check-dist` refusal of the built output, or a bind-time
- * startDaemon error. A SIGTERM/SIGINT abort, a lock contention
- * ("someone else is already serving"), and any other transient is
- * NOT written — those would otherwise wedge the MCP auto-start
- * forever. */
+ * `stage` is one of:
+ *   - `"build-failed"` — a non-zero build exit or a `check-dist`
+ *     refusal of the built output. Honoured indefinitely until the
+ *     consumer's input fingerprint changes.
+ *   - `"start-failed"` — a bind-time startDaemon error (port
+ *     permission denied, sqlite migration refused). Same lifetime
+ *     as `build-failed`.
+ *   - `"signal-terminated"` — an EXTERNAL signal killed the build
+ *     (oom-killer SIGKILL, admin `kill -9`, a reaching
+ *     process-group kill). Honoured for `SIGNAL_TERMINATION_BACKOFF_MS`
+ *     only; afterwards `ensureDaemon` clears it and respawns
+ *     (#251 round 6 NIT 2). An INTERNAL abort (our own
+ *     AbortController, SIGINT / SIGTERM handled by serve) is NEVER
+ *     persisted — the user is cancelling actively and suppressing
+ *     their next tool call would be wrong. */
 export interface StartFailureRecord {
-  readonly stage: "build-failed" | "start-failed";
+  readonly stage: "build-failed" | "start-failed" | "signal-terminated";
   /** The error message (user-facing, bounded). */
   readonly message: string;
   /** Last ~4 KiB of the spawned child's stderr, when available. */
@@ -638,14 +648,44 @@ export interface StartFailureRecord {
   readonly version: string;
   /** Snapshot of the inputs that failed.
    *
-   * `fingerprint` is a deterministic hash over the consumer's
-   * build inputs at failure time (see `input-fingerprint.ts`).
-   * `ensureDaemon` compares this hash with the current fingerprint
-   * and respawn-suppresses only while they match. */
-  readonly inputs: {
-    readonly fingerprint: string;
-  };
+   * EITHER `fingerprint` is a deterministic hash over the
+   * consumer's build inputs at failure time (see
+   * `input-fingerprint.ts`) and `ensureDaemon` compares it with
+   * the current fingerprint and respawn-suppresses only while they
+   * match — OR `fingerprintUnknown` is `true`, meaning the listing
+   * could not be computed (a `.git` gitlink pointing at a missing
+   * gitdir, a corrupt index, a listing OOM; #251 round 6 NIT 1).
+   * An unknown-fingerprint record is honoured for ONE respawn
+   * attempt per `ensureDaemon` call, surfacing the stored reason
+   * if the respawn also fails. */
+  readonly inputs: FingerprintInputs;
 }
+
+/** Discriminated-union carrier for `StartFailureRecord.inputs`.
+ * Carries either a concrete fingerprint or an explicit "unknown"
+ * tag — never the empty-string sentinel the round-5 shape used,
+ * which `readStartFailure` silently dropped.
+ *
+ * Kept as the wire-level shape so legacy records that still carry
+ * `inputs: { fingerprint: "..." }` continue to parse unchanged. */
+export type FingerprintInputs =
+  | { readonly fingerprint: string; readonly fingerprintUnknown?: undefined }
+  | { readonly fingerprint?: undefined; readonly fingerprintUnknown: true };
+
+/** In-memory snapshot of the pre-build fingerprint (#251 round 6
+ * NIT 1). `serve/cli.ts` carries this through every failure path so
+ * the KNOWN/UNKNOWN state is preserved verbatim into the record. */
+export type FingerprintSnapshot =
+  | { readonly kind: "known"; readonly value: string }
+  | { readonly kind: "unknown" };
+
+/** How long (in ms) a `signal-terminated` record keeps suppressing
+ * MCP respawns. After this window ensureDaemon clears the record and
+ * allows a fresh respawn. Short enough that a one-off oom-killer
+ * doesn't wedge the day; long enough that a repeating signal kill
+ * (a saturated host) doesn't rebuild on every tool call (#251 round
+ * 6 NIT 2). Named constant so a test can import the same value. */
+export const SIGNAL_TERMINATION_BACKOFF_MS = 60_000;
 
 /** Message bound for `StartFailureRecord.message`. A failure message
  * is user-facing and must never include a secret (`revkit serve`
@@ -664,14 +704,19 @@ export function startFailurePath(repoRoot: string): string {
 }
 
 /** Write `.revkit/start-failed.json` atomically at mode 0600.
- * Callers: `revkit serve` ONLY on a genuine build-failed /
- * check-dist-failed / startDaemon-failed outcome. Never carries
- * secrets (the daemon has not minted its agent token yet at this
- * point). */
+ * Callers: `revkit serve` on a genuine build-failed / check-dist-
+ * failed / startDaemon-failed outcome, OR a `signal-terminated`
+ * record for an EXTERNAL signal kill under the round-6 backoff
+ * policy. Never carries secrets (the daemon has not minted its
+ * agent token yet at this point). */
 export function writeStartFailure(repoRoot: string, record: StartFailureRecord): void {
   ensureRevkitDir(repoRoot);
   // Bound the message and tail so a runaway stack trace cannot
   // blow past the atomic-write ceiling.
+  const inputs: FingerprintInputs =
+    record.inputs.fingerprintUnknown === true
+      ? { fingerprintUnknown: true }
+      : { fingerprint: record.inputs.fingerprint };
   const bounded: StartFailureRecord = {
     stage: record.stage,
     message: record.message.slice(0, START_FAILURE_MESSAGE_MAX),
@@ -680,7 +725,7 @@ export function writeStartFailure(repoRoot: string, record: StartFailureRecord):
       : {}),
     failedAt: record.failedAt,
     version: record.version,
-    inputs: { fingerprint: record.inputs.fingerprint },
+    inputs,
   };
   writeSecretAtomic(startFailurePath(repoRoot), JSON.stringify(bounded, null, 2) + "\n");
 }
@@ -688,7 +733,18 @@ export function writeStartFailure(repoRoot: string, record: StartFailureRecord):
 /** Read `.revkit/start-failed.json`. Returns `undefined` when the
  * file is absent, unreadable, unparsable, or carries a shape this
  * module does not recognise. Fail-closed — a malformed record never
- * blocks a spawn. */
+ * blocks a spawn.
+ *
+ * #251 round 6 NIT 1: accepts an `{ fingerprintUnknown: true }`
+ * inputs shape in addition to `{ fingerprint: "<hex>" }`. The old
+ * shape rejected any record whose fingerprint was empty-string,
+ * which the pre-fix serve wrote whenever `computeInputFingerprint`
+ * returned undefined — the error was then invisible to
+ * `ensureDaemon`. A legacy record with `{ fingerprint: "" }` is
+ * treated as an unknown-fingerprint record (upgrade path).
+ *
+ * #251 round 6 NIT 2: accepts `stage: "signal-terminated"` for the
+ * external-signal backoff path. */
 export function readStartFailure(repoRoot: string): StartFailureRecord | undefined {
   const path = startFailurePath(repoRoot);
   if (!existsSync(path)) return undefined;
@@ -707,22 +763,34 @@ export function readStartFailure(repoRoot: string): StartFailureRecord | undefin
   if (parsed === null || typeof parsed !== "object") return undefined;
   const record = parsed as Record<string, unknown>;
   const stage = record.stage;
-  if (stage !== "build-failed" && stage !== "start-failed") {
+  if (stage !== "build-failed" && stage !== "start-failed" && stage !== "signal-terminated") {
     return undefined;
   }
   if (typeof record.message !== "string") return undefined;
   if (typeof record.failedAt !== "string") return undefined;
   if (typeof record.version !== "string") return undefined;
   const inputs = record.inputs as Record<string, unknown> | undefined;
-  if (inputs === undefined || typeof inputs.fingerprint !== "string") return undefined;
-  if (inputs.fingerprint.length === 0) return undefined;
+  if (inputs === undefined) return undefined;
+  let parsedInputs: FingerprintInputs | undefined;
+  if (inputs.fingerprintUnknown === true) {
+    parsedInputs = { fingerprintUnknown: true };
+  } else if (typeof inputs.fingerprint === "string") {
+    // Treat the legacy empty-string sentinel (round 5 and earlier)
+    // as an unknown-fingerprint record under the new shape — same
+    // "we have an error but can't compare inputs" semantics.
+    parsedInputs =
+      inputs.fingerprint.length === 0
+        ? { fingerprintUnknown: true }
+        : { fingerprint: inputs.fingerprint };
+  }
+  if (parsedInputs === undefined) return undefined;
   return {
     stage,
     message: record.message,
     ...(typeof record.stderrTail === "string" ? { stderrTail: record.stderrTail } : {}),
     failedAt: record.failedAt,
     version: record.version,
-    inputs: { fingerprint: inputs.fingerprint },
+    inputs: parsedInputs,
   };
 }
 

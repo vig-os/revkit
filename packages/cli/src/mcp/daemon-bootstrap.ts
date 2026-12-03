@@ -36,6 +36,7 @@ import {
   isReadyServeState,
   pidIsAlive,
   readStartFailure,
+  SIGNAL_TERMINATION_BACKOFF_MS,
   type ServeState,
   type StartFailureRecord,
 } from "../serve/serve-state.ts";
@@ -292,25 +293,51 @@ export async function ensureDaemon(options: BootstrapOptions): Promise<Bootstrap
   // every MCP tool call would keep blindly respawning it. The
   // record is honoured only while the input fingerprint matches
   // what was recorded at failure time; any change to the consumer's
-  // docs/vocab/plots/package.json flips the fingerprint and the
-  // record is treated as stale (cleared, then spawn proceeds).
+  // tree flips the fingerprint and the record is treated as stale
+  // (cleared, then spawn proceeds).
   //
-  // When the fingerprint cannot be computed (missing / unreadable
-  // repoRoot), we also treat the record as stale: respawn-
-  // suppression cannot be proved to still apply, so prefer "try
-  // again" to "surface forever".
+  // #251 round 6:
+  //  - NIT 1 (UNKNOWN fingerprint). When the recorded fingerprint
+  //    was unknown at write time (a `.git` gitlink pointing at a
+  //    missing gitdir, a listing OOM), we cannot do an input-
+  //    comparison. Allow ONE respawn attempt per `ensureDaemon`
+  //    call: if the respawn itself fails, surface the stored error
+  //    so the agent doesn't keep seeing a blind reconnect loop.
+  //  - NIT 2 (SIGNAL-TERMINATED). An external signal kill
+  //    (oom-killer, admin `kill -9`) is honoured for
+  //    `SIGNAL_TERMINATION_BACKOFF_MS` only; after the backoff
+  //    window the record is cleared and respawn proceeds.
   const failure = readFailure(repoRoot);
+  let suppressedUnknownFailure: StartFailureRecord | undefined;
   if (failure !== undefined) {
-    const currentFingerprint = computeFingerprint(repoRoot);
-    if (
-      currentFingerprint !== undefined &&
-      currentFingerprint === failure.inputs.fingerprint
-    ) {
-      throw new DaemonStartFailedError(failure);
+    if (failure.stage === "signal-terminated") {
+      const ageMs = Math.max(0, clock() - Date.parse(failure.failedAt));
+      if (!Number.isFinite(ageMs) || ageMs < SIGNAL_TERMINATION_BACKOFF_MS) {
+        throw new DaemonStartFailedError(failure);
+      }
+      // Backoff expired — clear and proceed. The next external
+      // signal kill writes a fresh record with a fresh backoff.
+      clearFailure(repoRoot);
+    } else if (failure.inputs.fingerprintUnknown === true) {
+      // NIT 1: unknown fingerprint. Clear the stale record so
+      // a successful respawn below reclaims the normal path, but
+      // remember the reason so a follow-up failure during THIS
+      // call surfaces it instead of a bare transport error.
+      clearFailure(repoRoot);
+      suppressedUnknownFailure = failure;
+    } else {
+      const currentFingerprint = computeFingerprint(repoRoot);
+      if (
+        currentFingerprint !== undefined &&
+        failure.inputs.fingerprint !== undefined &&
+        currentFingerprint === failure.inputs.fingerprint
+      ) {
+        throw new DaemonStartFailedError(failure);
+      }
+      // Inputs changed (or unreadable) — the user likely edited a
+      // file. Clear the record and proceed to spawn a fresh daemon.
+      clearFailure(repoRoot);
     }
-    // Inputs changed (or unreadable) — the user likely edited a
-    // file. Clear the record and proceed to spawn a fresh daemon.
-    clearFailure(repoRoot);
   }
 
   // Case 2: no live daemon. Spawn one.
@@ -380,6 +407,16 @@ export async function ensureDaemon(options: BootstrapOptions): Promise<Bootstrap
       startingPid: state.pid,
     });
     return { state: ready, spawned: true };
+  }
+  // The spawn window elapsed without a daemon taking the lock.
+  // #251 round 6 NIT 1: if we entered this call with an
+  // unknown-fingerprint record (NIT 1 above), the single respawn
+  // attempt has now effectively failed — surface the stored reason
+  // instead of the bare `did not take lock` transport error so the
+  // agent reads WHY the previous serve could not fingerprint its
+  // inputs.
+  if (suppressedUnknownFailure !== undefined) {
+    throw new DaemonStartFailedError(suppressedUnknownFailure);
   }
   throw new Error(
     `spawned daemon did not take '.revkit/daemon.lock' within ${waitMs} ms`,

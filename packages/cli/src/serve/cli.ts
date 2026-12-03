@@ -20,10 +20,12 @@ import {
   promoteStagingDir,
   writeStartFailure,
   type AcquiredStartingDaemon,
+  type FingerprintSnapshot,
 } from "./serve-state.ts";
 import { findRepoRootByPackageJson } from "../repo-root.ts";
 import { defaultConsumerDist } from "../build/packaged.ts";
 import { runBuildCommand } from "../build/cli.ts";
+import { AstroBuildSignalError } from "../review/build.ts";
 import { computeInputFingerprint } from "./input-fingerprint.ts";
 import { mintToken } from "./auth.ts";
 
@@ -338,9 +340,17 @@ export async function runServeCommand(args: readonly string[], env: RunServeEnv)
   // already fixed. The pre-build fingerprint pins "the inputs that
   // failed", and any edit after it flips the current-tree hash so
   // ensureDaemon clears the suppression on the next tool call.
-  const preBuildFingerprint = needsAutoBuild
-    ? (computeInputFingerprint(repoRoot) ?? "")
-    : "";
+  //
+  // #251 round 6 NIT 1: track the fingerprint's KNOWN / UNKNOWN
+  // state EXPLICITLY. `computeInputFingerprint` returns `undefined`
+  // when the listing cannot be produced (a `.git` gitlink pointing
+  // at a missing gitdir, a corrupt index, a listing OOM) — we must
+  // NOT collapse that to the empty-string sentinel the old shape
+  // used, because `readStartFailure` then dropped the record on
+  // the floor and `ensureDaemon` saw no reason at all.
+  const preBuildFingerprint: FingerprintSnapshot | undefined = needsAutoBuild
+    ? toSnapshot(computeInputFingerprint(repoRoot))
+    : undefined;
 
   if (needsAutoBuild) {
     // Auto-build the consumer's tree before serving. If it fails,
@@ -367,32 +377,48 @@ export async function runServeCommand(args: readonly string[], env: RunServeEnv)
       removeStaging();
       const abortedBySignal = buildAbort?.signal.aborted === true;
       const errorMessage = (error as Error).message;
-      // #251 round 5 (b): an external SIGKILL (oom-killer, admin
-      // kill) surfaces here as a throw whose message carries the
-      // "terminated by signal" marker spawnAstroBuild attached. The
-      // round-3 rule applies — do NOT persist a start-failure
-      // record, so the next ensureDaemon respawns cleanly.
-      const signalTerminated =
-        errorMessage.includes("aborted by signal") ||
-        errorMessage.includes("terminated by signal");
-      const message = abortedBySignal
+      // #251 round 6 BLOCKER: classification is TYPED, not
+      // string-matched. `AstroBuildSignalError` is the signal
+      // discriminator — `aborted: true` for our own AbortController
+      // (SIGINT/SIGTERM caught by serve), `aborted: false` for an
+      // EXTERNAL signal (oom-killer SIGKILL, admin `kill -9`). The
+      // pre-fix detector scanned `error.message` for "aborted by
+      // signal" / "terminated by signal", which the message EMBEDS
+      // from astro's stderr tail — a genuine exit-1 compile error
+      // whose output quoted the phrase was wrongly classified as a
+      // signal kill, and the start-failure record was never written.
+      const signalError =
+        error instanceof AstroBuildSignalError ? error : undefined;
+      const internalAbort = abortedBySignal || signalError?.aborted === true;
+      const externalSignal = signalError !== undefined && signalError.aborted === false;
+      const message = internalAbort
         ? `auto-build aborted by ${abortedViaSignal.reason || "signal"}`
-        : signalTerminated
+        : externalSignal
           ? `revkit serve: auto-build terminated by signal:\n${errorMessage}`
           : `revkit serve: auto-build failed:\n${errorMessage}`;
-      // A build-ending signal / abort is NEVER recorded as a
-      // start-failure (#251 round 3 BLOCKER 2, round 5 (b)): the
-      // record is reserved for genuine build or check-dist failures
-      // that the user needs to fix. A transient abort would
-      // otherwise wedge every future MCP auto-spawn until the user
-      // manually removes the file.
-      if (!abortedBySignal && !signalTerminated) {
+      // #251 round 6 NIT 2: a REPEATABLE external signal kill
+      // (oom-killer) used to rebuild on every call because the
+      // round-5 shape persisted no record for ANY signal termination.
+      // We now record external signals with `stage: "signal-terminated"`
+      // and a time-based backoff (see `SIGNAL_TERMINATION_BACKOFF_MS`),
+      // while internal aborts (the user's own SIGTERM) stay
+      // unrecorded — the user is actively cancelling, so suppressing
+      // their next tool call is wrong.
+      if (externalSignal) {
+        writeStartFailure(repoRoot, {
+          stage: "signal-terminated",
+          message,
+          failedAt: new Date().toISOString(),
+          version: env.version,
+          inputs: toFingerprintInputs(preBuildFingerprint),
+        });
+      } else if (!internalAbort) {
         writeStartFailure(repoRoot, {
           stage: "build-failed",
           message,
           failedAt: new Date().toISOString(),
           version: env.version,
-          inputs: { fingerprint: preBuildFingerprint },
+          inputs: toFingerprintInputs(preBuildFingerprint),
         });
       }
       acquired?.release();
@@ -406,36 +432,46 @@ export async function runServeCommand(args: readonly string[], env: RunServeEnv)
       removeBuildSignalHandlers();
       removeStaging();
       const stderrTail = buildResult.stderr.slice(-4096);
-      // If a signal arrived while the build was in flight, treat
-      // this exit as an abort (not a build failure the user needs
-      // to fix). We do NOT persist a start-failure for a signal
-      // abort — see the matching comment on the catch branch.
-      // #251 round 5 (b): also honour `signalTerminated` from the
-      // build layer so an EXTERNAL signal (oom-killer SIGKILL, admin
-      // kill) that never flipped our AbortController is suppressed
-      // the same way.
+      // #251 round 6 BLOCKER + NIT 2: classification is TYPED via
+      // the result's `signalTerminated` / `signalAborted` fields,
+      // not a string match. An internal abort (our AbortController)
+      // is never persisted; an EXTERNAL signal termination is
+      // recorded with `stage: "signal-terminated"` so a repeating
+      // oom-killer gets its backoff.
       const abortedBySignal = buildAbort?.signal.aborted === true;
       const signalTerminated = buildResult.signalTerminated === true;
-      const message = abortedBySignal
+      const signalAborted = buildResult.signalAborted === true;
+      const internalAbort = abortedBySignal || (signalTerminated && signalAborted);
+      const externalSignal = signalTerminated && !signalAborted;
+      const message = internalAbort
         ? `revkit serve: auto-build aborted by ${abortedViaSignal.reason || "signal"}`
-        : signalTerminated
+        : externalSignal
           ? "revkit serve: auto-build terminated by signal (see stderrTail)"
           : "revkit serve: auto-build failed (see stderrTail)";
-      if (!abortedBySignal && !signalTerminated) {
+      if (externalSignal) {
+        writeStartFailure(repoRoot, {
+          stage: "signal-terminated",
+          message,
+          stderrTail,
+          failedAt: new Date().toISOString(),
+          version: env.version,
+          inputs: toFingerprintInputs(preBuildFingerprint),
+        });
+      } else if (!internalAbort) {
         writeStartFailure(repoRoot, {
           stage: "build-failed",
           message,
           stderrTail,
           failedAt: new Date().toISOString(),
           version: env.version,
-          inputs: { fingerprint: preBuildFingerprint },
+          inputs: toFingerprintInputs(preBuildFingerprint),
         });
       }
       acquired?.release();
       return {
         exitCode: buildResult.exitCode,
         stdout: buildResult.stdout,
-        stderr: abortedBySignal || signalTerminated
+        stderr: internalAbort || externalSignal
           ? `${message}\n`
           : `revkit serve: auto-build failed:\n${buildResult.stderr}`,
       };
@@ -456,7 +492,7 @@ export async function runServeCommand(args: readonly string[], env: RunServeEnv)
           message,
           failedAt: new Date().toISOString(),
           version: env.version,
-          inputs: { fingerprint: preBuildFingerprint },
+          inputs: toFingerprintInputs(preBuildFingerprint),
         });
         acquired?.release();
         return {
@@ -520,17 +556,19 @@ export async function runServeCommand(args: readonly string[], env: RunServeEnv)
       // Use the same pre-build fingerprint so a start-time failure
       // and its earlier build-failure variants refer to the same
       // "inputs that failed" snapshot. When no auto-build ran
-      // (`--dir` explicit), fall back to the current tree.
-      const fingerprint =
-        preBuildFingerprint.length > 0
-          ? preBuildFingerprint
-          : (computeInputFingerprint(repoRoot) ?? "");
+      // (`--dir` explicit), fall back to the current tree. The
+      // KNOWN/UNKNOWN state is preserved through `FingerprintSnapshot`
+      // (#251 round 6 NIT 1) so a listing failure reaches the
+      // record as `fingerprintUnknown: true`, never as an empty
+      // string sentinel `readStartFailure` would silently drop.
+      const snapshot: FingerprintSnapshot =
+        preBuildFingerprint ?? toSnapshot(computeInputFingerprint(repoRoot));
       writeStartFailure(repoRoot, {
         stage: "start-failed",
         message: `revkit serve: startDaemon failed: ${message}`,
         failedAt: new Date().toISOString(),
         version: env.version,
-        inputs: { fingerprint },
+        inputs: toFingerprintInputs(snapshot),
       });
     }
     acquired?.release();
@@ -578,4 +616,24 @@ export async function runServeCommand(args: readonly string[], env: RunServeEnv)
     stderr: "",
     blockForever,
   };
+}
+
+/** Wrap `computeInputFingerprint`'s `string | undefined` into the
+ * typed snapshot the record writer consumes (#251 round 6 NIT 1).
+ * The old shape collapsed `undefined` to the empty-string sentinel,
+ * which `readStartFailure` then dropped on the floor — the error was
+ * recorded only in logs, never on disk. */
+function toSnapshot(fingerprint: string | undefined): FingerprintSnapshot {
+  return fingerprint === undefined ? { kind: "unknown" } : { kind: "known", value: fingerprint };
+}
+
+/** Project a `FingerprintSnapshot` into the on-disk `inputs` shape
+ * `writeStartFailure` consumes (#251 round 6 NIT 1). */
+function toFingerprintInputs(
+  snapshot: FingerprintSnapshot | undefined,
+): { readonly fingerprint: string } | { readonly fingerprintUnknown: true } {
+  if (snapshot === undefined || snapshot.kind === "unknown") {
+    return { fingerprintUnknown: true };
+  }
+  return { fingerprint: snapshot.value };
 }

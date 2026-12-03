@@ -31,6 +31,7 @@ export {
   type EnsurePrCommitsOptions,
 } from "./fetch-pr.ts";
 export {
+  AstroBuildSignalError,
   buildChildEnv,
   BUILD_ENV_ALLOWLIST,
   BUILD_ENV_TOKEN_DENYLIST,

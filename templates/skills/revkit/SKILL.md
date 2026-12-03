@@ -526,11 +526,15 @@ waking the agent mid-turn.
   held, and a second `revkit serve` is refused.
 - **A tool returns `revkit mcp: daemon failed to start (<stage>
   at <time>): <reason>`** — the last `revkit serve` auto-build or
-  bind-time startup failed (`<stage>` is `build-failed` or
-  `start-failed`) and the reason is persisted in
-  `.revkit/start-failed.json`. The record carries an input
-  fingerprint over the whole repo-root file listing: the paths
-  returned by
+  bind-time startup failed and the reason is persisted in
+  `.revkit/start-failed.json`. `<stage>` is one of:
+  `build-failed` (non-zero build exit, or a `check-dist` refusal
+  of the built output), `start-failed` (bind-time `startDaemon`
+  error — port permission denied, sqlite migration refused), or
+  `signal-terminated` (an EXTERNAL signal killed the build — see
+  "signal terminations" below).
+  The record carries an input fingerprint over the whole
+  repo-root file listing: the paths returned by
   `git ls-files -z -co --exclude-standard -- :(exclude).revkit`
   (tracked + untracked-not-ignored, with the daemon's own
   `.revkit/` state excluded) in a git working tree, or a fallback
@@ -540,15 +544,25 @@ waking the agent mid-turn.
   into a SHA-256; revkit's own CLI version is also mixed in so an
   upgrade invalidates every prior record. The listing uses
   NUL-terminated output (`-z`) so non-ASCII filenames
-  (`docs/über.mdx`) and names with leading or trailing whitespace
-  are recorded verbatim. If `git ls-files` fails (very large repo,
-  corrupt index), the fingerprint is `undefined` and the caller
-  treats that as "clear and proceed" — we never silently fall
-  back to a filesystem walk that ignores `.gitignore`. The
-  fingerprint is computed BEFORE the build starts, so a fix saved
-  mid-build is never absorbed into the recorded hash. MCP refuses
-  to respawn only while the current fingerprint matches the
-  recorded one, so any edit anywhere in the tree — fixed MDX
+  (`docs/über.mdx`), names with leading or trailing whitespace,
+  and names containing backslashes (`docs/back\slash.mdx`) are
+  recorded verbatim.
+  **Unknown-fingerprint records (round 6 NIT 1).** If
+  `git ls-files` fails (very large repo, corrupt index, a `.git`
+  gitlink pointing at a missing gitdir), the fingerprint is
+  recorded as `fingerprintUnknown: true` INSTEAD of the hash. The
+  stored reason is NOT dropped on the floor — MCP's next
+  `ensureDaemon` clears the record and allows ONE respawn
+  attempt; if that respawn also fails, the stored reason is
+  surfaced so the agent reads WHY the previous serve could not
+  fingerprint its inputs, not a bare transport error. We never
+  silently fall back to a filesystem walk that ignores
+  `.gitignore` in a git working tree (the walk would mix
+  generated output into the hash and flap on every retry).
+  The fingerprint is computed BEFORE the build starts, so a fix
+  saved mid-build is never absorbed into the recorded hash. MCP
+  refuses to respawn only while the current fingerprint matches
+  the recorded one, so any edit anywhere in the tree — fixed MDX
   syntax, a renamed term, a new plot file, a corrected
   `components/*.tsx`, a bumped `package.json` — invalidates the
   record and the NEXT MCP tool call will spawn a fresh `revkit
@@ -561,12 +575,20 @@ waking the agent mid-turn.
   a successful `revkit serve` bind also clear the record. Manual
   escape: run `revkit serve` directly to see the live error, or
   `rm .revkit/start-failed.json` to force the next MCP tool call
-  to retry. A transient — a SIGTERM abort of the cold build, a
-  lock contention from a parallel `revkit serve`, a bind-time
-  race, or an EXTERNAL signal termination (oom-killer SIGKILL,
-  admin `kill -9`) — is NEVER persisted; only a real build /
-  startup failure lands here. On SIGINT / SIGTERM the running
-  cold build is aborted: the daemon sends SIGTERM to the astro
-  child's process group and escalates to SIGKILL after a 5 s
-  grace, so `revkit serve` exits promptly even when astro
+  to retry.
+  **Signal terminations (round 6 NIT 2).** An EXTERNAL signal
+  (oom-killer SIGKILL, admin `kill -9`, a reaching process-group
+  kill) lands as `stage: "signal-terminated"` with a short
+  time-based backoff (60 s, named `SIGNAL_TERMINATION_BACKOFF_MS`).
+  Inside the window the stored reason surfaces so the agent sees
+  WHY the daemon could not start; after the window `ensureDaemon`
+  clears the record and respawns. The old shape wrote no record
+  for signal kills, so a repeating oom-killer rebuilt on every
+  tool call. An INTERNAL abort (our own AbortController — SIGINT /
+  SIGTERM caught by `revkit serve`) is still NEVER persisted,
+  because the user is cancelling actively. Lock contentions and
+  bind-time races also never write a record. On SIGINT / SIGTERM
+  the running cold build is aborted: the daemon sends SIGTERM to
+  the astro child's process group and escalates to SIGKILL after
+  a 5 s grace, so `revkit serve` exits promptly even when astro
   installs its own SIGTERM handler.

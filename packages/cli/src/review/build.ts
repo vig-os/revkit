@@ -79,6 +79,46 @@ export interface SpawnResult {
   readonly signalCode?: string | null;
 }
 
+/** Thrown by `spawnAstroBuild` when the astro child ended by SIGNAL —
+ * either our own `AbortController` firing (`aborted: true`) or an
+ * EXTERNAL signal that killed the child from outside revkit (an
+ * oom-killer SIGKILL, an admin `kill -9`, a parent-group kill that
+ * reached us; `aborted: false`).
+ *
+ * The caller BRANCHES ON TYPE (`error instanceof AstroBuildSignalError`),
+ * NOT on the error's message (#251 round 6 BLOCKER). The old
+ * `.message.includes("terminated by signal")` detector produced a
+ * false positive whenever a genuine `exit 1` compile error happened
+ * to quote the phrase in its stderr tail (the message embeds that
+ * tail). A typed error can never be mistaken for one. */
+export class AstroBuildSignalError extends Error {
+  /** The signal name reported by the runtime (`"SIGKILL"`,
+   * `"SIGTERM"`, …) when known, or `null` when only the exit code
+   * (`>= 128`) implied a signal. */
+  readonly signal: string | null;
+  /** Exit code the process reported, if any. Typically `128 + signo`
+   * for an external signal, or whatever the runtime reports for an
+   * aborted child. */
+  readonly exitCode: number;
+  /** `true` when our own `AbortController` fired (SIGINT / SIGTERM
+   * caught by `revkit serve`), `false` when an EXTERNAL signal
+   * killed the child. The caller distinguishes these two: an
+   * internal abort is never persisted as a start-failure; an
+   * external signal termination is recorded with a signal-backoff
+   * stage so a repeating oom-killer does not rebuild on every MCP
+   * tool call (#251 round 6 NIT 2). */
+  readonly aborted: boolean;
+  constructor(args: { signal: string | null; exitCode: number; aborted: boolean }) {
+    const label = args.signal ?? `exit ${args.exitCode}`;
+    const prefix = args.aborted ? "aborted" : "terminated";
+    super(`astro build ${prefix} by signal (${label})`);
+    this.name = "AstroBuildSignalError";
+    this.signal = args.signal;
+    this.exitCode = args.exitCode;
+    this.aborted = args.aborted;
+  }
+}
+
 /** Injectable spawner shape. Tests provide a stub.
  *
  * `signal` (#251 B1) is an optional AbortSignal that must kill the
@@ -283,10 +323,19 @@ export async function spawnAstroBuild(options: SpawnAstroBuildOptions): Promise<
     if (result.exitCode !== 0) {
       // Abort → exit 143 (SIGTERM) or similar; the caller
       // (serve/cli.ts) already knows why, so re-raise a tagged
-      // error rather than confusing the operator with a tail of
-      // vite's "killed" noise.
+      // TYPED error rather than confusing the operator with a tail
+      // of vite's "killed" noise. `AstroBuildSignalError` is
+      // discriminated by type everywhere upstream; no caller
+      // inspects the message for the signal phrase any more
+      // (#251 round 6 BLOCKER).
       if (options.signal?.aborted === true) {
-        throw new Error("astro build aborted by signal");
+        throw new AstroBuildSignalError({
+          signal: typeof result.signalCode === "string" && result.signalCode.length > 0
+            ? result.signalCode
+            : null,
+          exitCode: result.exitCode,
+          aborted: true,
+        });
       }
       // #251 round 5 (b): an EXTERNAL signal termination (oom-killer
       // SIGKILL, an admin `kill -9`, a parent process group kill
@@ -294,18 +343,21 @@ export async function spawnAstroBuild(options: SpawnAstroBuildOptions): Promise<
       // failure — astro never got to write a diagnostic. Bun exposes
       // this as a non-null `signalCode` on the Subprocess; we fall
       // back to an `exitCode >= 128` check for runtimes where the
-      // code is `128 + signo` instead. The caller (`runBuildCommand`
-      // → `runServeCommand`) uses the thrown-message marker to skip
-      // writing `.revkit/start-failed.json`.
+      // code is `128 + signo` instead. The caller branches on
+      // `error instanceof AstroBuildSignalError` to persist a
+      // signal-terminated record (round 6 NIT 2) instead of the
+      // string-match the round-5 shape relied on.
       if (
         (result.signalCode != null && result.signalCode !== "") ||
         result.exitCode >= 128
       ) {
-        const label =
-          result.signalCode != null && result.signalCode !== ""
+        throw new AstroBuildSignalError({
+          signal: typeof result.signalCode === "string" && result.signalCode.length > 0
             ? result.signalCode
-            : `exit ${result.exitCode}`;
-        throw new Error(`astro build terminated by signal (${label})`);
+            : null,
+          exitCode: result.exitCode,
+          aborted: false,
+        });
       }
       const tail = result.stderr.slice(-4096);
       throw new Error(`astro build exited ${result.exitCode}. Tail:\n${tail}`);

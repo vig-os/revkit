@@ -282,4 +282,36 @@ describe("computeInputFingerprint", () => {
       expect(after).toBe(before);
     },
   );
+
+  test(
+    "#251 round 6 NIT 3: a filename with a backslash is listed verbatim; size changes flip the hash",
+    () => {
+      // Pre-fix (c3fdf13): the git-listing path called
+      //   entry.split(/[/\\]+/).join("/")
+      // defensively on every line — which also split on
+      // backslashes. A legitimate filename `docs/back\slash.mdx`
+      // was rewritten to `docs/back/slash.mdx`, which lstat then
+      // could not find (silent `stat-failed` token), so the file's
+      // size never contributed to the hash. A fix that changed
+      // only the broken file left the recorded hash unchanged and
+      // MCP kept suppressing retries. Post-fix: we DO NOT split on
+      // backslash — git emits POSIX forward slashes, so no
+      // normalisation is needed.
+      execFileSync("git", ["-C", repoRoot, "init", "-q"]);
+      execFileSync("git", ["-C", repoRoot, "config", "user.email", "t@e.com"]);
+      execFileSync("git", ["-C", repoRoot, "config", "user.name", "t"]);
+      mkdirSync(join(repoRoot, "docs"), { recursive: true });
+      const backslashPath = join(repoRoot, "docs", "back\\slash.mdx");
+      writeFileSync(backslashPath, "x");
+      writeFileSync(join(repoRoot, "package.json"), "{}");
+      execFileSync("git", ["-C", repoRoot, "add", "-A"]);
+      execFileSync("git", ["-C", repoRoot, "commit", "-q", "-m", "init"]);
+      const before = computeInputFingerprint(repoRoot);
+      writeFileSync(backslashPath, "xyz");
+      const now = new Date();
+      utimesSync(backslashPath, now, new Date(now.getTime() + 2000));
+      const after = computeInputFingerprint(repoRoot);
+      expect(after).not.toBe(before);
+    },
+  );
 });

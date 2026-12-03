@@ -799,6 +799,142 @@ describe("ensureDaemon — #251 B2 (prompt building diagnostic) & N1 (persisted 
     },
   );
 
+  test(
+    "#251 round 6 NIT 1: an UNKNOWN-fingerprint record allows one respawn attempt; a timed-out respawn surfaces the stored reason",
+    async () => {
+      // Pre-fix (c3fdf13): the record's fingerprint was stored as
+      // an empty string when computeInputFingerprint returned
+      // undefined, and readStartFailure then rejected the record
+      // entirely — ensureDaemon saw no reason and spawned blindly.
+      // When that respawn also failed, the agent saw a bare
+      // "did not take lock" transport error with no hint of WHY
+      // the previous serve could not fingerprint its inputs.
+      // Post-fix: the record carries `fingerprintUnknown: true`,
+      // ensureDaemon clears it so one respawn can proceed, and if
+      // THAT respawn also fails (the lock is never taken), the
+      // stored reason is surfaced instead.
+      const failure: StartFailureRecord = {
+        stage: "build-failed",
+        message: "revkit serve: fingerprint listing refused (gitdir missing)",
+        stderrTail: "fatal: not a git repository",
+        failedAt: new Date().toISOString(),
+        version: "0.0.0-test",
+        inputs: { fingerprintUnknown: true },
+      };
+      // Stateful stub — once `clearStartFailure` fires, subsequent
+      // reads see no record (mirrors the file-removal production
+      // path). Without this, the spawn-poll loop's `readFailure`
+      // throws the stored record on c3fdf13 too — hiding the
+      // transport-error → suppressed-reason distinction we are
+      // proving.
+      let cleared = false;
+      let clearCalls = 0;
+      let spawnCalls = 0;
+      let threw: Error | undefined;
+      try {
+        await ensureDaemon({
+          repoRoot: root,
+          findRunningDaemon: () => undefined,
+          readStartFailure: () => (cleared ? undefined : failure),
+          clearStartFailure: () => {
+            clearCalls++;
+            cleared = true;
+          },
+          computeInputFingerprint: () => undefined, // still unknown
+          spawn: () => {
+            spawnCalls++;
+            return { pid: -1 };
+          },
+          sleep: async () => {},
+          pollIntervalMs: 1,
+          waitMs: 10,
+        });
+      } catch (error) {
+        threw = error as Error;
+      }
+      // The stored reason was cleared so one respawn could run…
+      expect(clearCalls).toBe(1);
+      expect(spawnCalls).toBe(1);
+      // …and because the respawn never bound (findRunningDaemon
+      // stays undefined) AND the record was cleared off disk, the
+      // stored reason surfaces here through the round-6
+      // suppressed-failure path. Pre-fix (c3fdf13): the error would
+      // be the bare `spawned daemon did not take .../daemon.lock`
+      // transport error — a different `.message`, and `.name`
+      // would be `"Error"`.
+      expect(threw).toBeDefined();
+      expect(threw?.name).toBe("DaemonStartFailedError");
+      expect(threw?.message).toContain("gitdir missing");
+    },
+  );
+
+  test(
+    "#251 round 6 NIT 2: a 'signal-terminated' record is honoured INSIDE the backoff window and cleared AFTER it",
+    async () => {
+      const { SIGNAL_TERMINATION_BACKOFF_MS } = await import(
+        "../../src/serve/serve-state.ts"
+      );
+      // Inside backoff: ensureDaemon throws the stored reason and
+      // does NOT spawn.
+      const insideBackoff: StartFailureRecord = {
+        stage: "signal-terminated",
+        message: "revkit serve: auto-build terminated by signal (SIGKILL)",
+        failedAt: new Date().toISOString(),
+        version: "0.0.0-test",
+        inputs: { fingerprint: "fp-irrelevant-within-backoff" },
+      };
+      let spawnCount = 0;
+      let threw: Error | undefined;
+      try {
+        await ensureDaemon({
+          repoRoot: root,
+          findRunningDaemon: () => undefined,
+          readStartFailure: () => insideBackoff,
+          clearStartFailure: () => {},
+          computeInputFingerprint: () => "fp-matches",
+          spawn: () => {
+            spawnCount++;
+            return { pid: 1 };
+          },
+          sleep: async () => {},
+          nowMs: () => Date.parse(insideBackoff.failedAt) + 1_000,
+        });
+      } catch (error) {
+        threw = error as Error;
+      }
+      expect(spawnCount).toBe(0);
+      expect(threw?.name).toBe("DaemonStartFailedError");
+      expect(threw?.message).toContain("terminated by signal");
+
+      // Outside the backoff window: ensureDaemon clears the record
+      // and proceeds to spawn.
+      const outsideBackoff: StartFailureRecord = { ...insideBackoff };
+      let clearCount = 0;
+      const ready = fixtureState({ instanceId: "ready-after-backoff" });
+      const result = await ensureDaemon({
+        repoRoot: root,
+        findRunningDaemon: (() => {
+          let n = 0;
+          return () => (n++ === 0 ? undefined : ready);
+        })(),
+        readStartFailure: () => outsideBackoff,
+        clearStartFailure: () => {
+          clearCount++;
+        },
+        computeInputFingerprint: () => "fp-irrelevant",
+        spawn: () => ({ pid: 2 }),
+        sleep: async () => {},
+        pollIntervalMs: 1,
+        waitMs: 100,
+        nowMs: () =>
+          Date.parse(outsideBackoff.failedAt) + SIGNAL_TERMINATION_BACKOFF_MS + 5_000,
+      });
+      expect(clearCount).toBe(1);
+      expect(result.spawned).toBe(true);
+      expect(result.state.instanceId).toBe("ready-after-backoff");
+    },
+  );
+
   test("#251 round-3 nit: DaemonBuildingError omits the pid when the recorded serve process is dead", async () => {
     // The pre-revert path named the serve pid even after it was
     // SIGKILLed (the astro child kept the lock alive through the

@@ -357,18 +357,15 @@ describe("runServeCommand — #251 round 3: signal handling, staging promotion, 
   );
 
   test(
-    "#251 round 5 (b): a build terminated by a signal (exit 128+n, e.g. 137 OOM) does NOT write a start-failure record",
+    "#251 round 6 NIT 2: an external signal termination (exit 137 OOM) writes a start-failure with stage 'signal-terminated'",
     async () => {
-      // Pre-fix (6c35db48): a signal-killed astro (oom-killer
-      // SIGKILL = exit 137 in bash convention, admin `kill -9`,
-      // any external signal that did NOT flip our own
-      // AbortController) returned `exitCode != 0` and the serve
-      // path planted a `.revkit/start-failed.json` record with an
-      // input fingerprint. The record then wedged MCP's respawn
-      // until the user manually removed the file or edited any
-      // file in the tree. Round 5 (b) honours the round-3 rule:
-      // a signal-terminated build is NEVER a genuine failure —
-      // write no record.
+      // Pre-fix (c3fdf13 — round 5 (b)): an external signal kill
+      // wrote NO record at all. A repeating oom-killer therefore
+      // rebuilt on EVERY MCP tool call, since no reason was
+      // remembered. Round 6 records the termination under a new
+      // typed stage with a short backoff so the agent reads the
+      // stored reason within the window and a healthy next build
+      // is attempted after it (not before).
       mkdirSync(join(root, "docs"), { recursive: true });
       writeFileSync(join(root, "docs", "a.md"), "# hi\n");
       const result = await runServeCommand([], {
@@ -379,16 +376,110 @@ describe("runServeCommand — #251 round 3: signal handling, staging promotion, 
           stdout: "",
           stderr: "astro was killed before it could write anything",
           signalTerminated: true,
+          // signalAborted: false (undefined) — EXTERNAL signal.
         }),
       });
       expect(result.exitCode).not.toBe(0);
-      // Round 5 (b) contract: no start-failure record for a
-      // signal termination. Pre-fix this file exists with a
-      // valid-looking fingerprint and a build-failed stage.
-      expect(readStartFailure(root)).toBeUndefined();
+      const failure = readStartFailure(root);
+      expect(failure).toBeDefined();
+      expect(failure?.stage).toBe("signal-terminated");
+      expect(failure?.stderrTail ?? "").toContain("astro was killed");
       // Lock + serve.json cleaned up as usual.
       expect(existsSync(join(root, ".revkit", "serve.json"))).toBe(false);
       expect(listDistStagingDirs(root)).toEqual([]);
+    },
+    10_000,
+  );
+
+  test(
+    "#251 round 6 NIT 2: an INTERNAL abort (signalAborted: true) is still NOT persisted",
+    async () => {
+      // The round-3 rule still applies to our own AbortController
+      // (SIGINT/SIGTERM caught by serve): the user is cancelling
+      // actively; a record would wedge their next tool call.
+      mkdirSync(join(root, "docs"), { recursive: true });
+      writeFileSync(join(root, "docs", "a.md"), "# hi\n");
+      const result = await runServeCommand([], {
+        cwd: root,
+        version: "test-0.1.0",
+        runBuildOverride: async () => ({
+          exitCode: 143, // 128 + SIGTERM
+          stdout: "",
+          stderr: "aborted",
+          signalTerminated: true,
+          signalAborted: true, // our own abort
+        }),
+      });
+      expect(result.exitCode).not.toBe(0);
+      expect(readStartFailure(root)).toBeUndefined();
+    },
+    10_000,
+  );
+
+  test(
+    "#251 round 6 BLOCKER: a thrown plain Error whose message contains 'terminated by signal' is NOT misclassified as a signal kill",
+    async () => {
+      // Pre-fix (c3fdf13): serve/cli.ts's catch block did
+      //   errorMessage.includes("terminated by signal")
+      // on the Error's message — which EMBEDS astro's stderr tail
+      // (see `revkit build: astro build exited N. Tail:\n<stderr>`).
+      // A genuine exit-1 compile error that quoted the phrase was
+      // wrongly flagged as a signal kill, so NO start-failure
+      // record was written and every MCP tool call rebuilt without
+      // the reason surfacing. Post-fix: classification is TYPED
+      // (`error instanceof AstroBuildSignalError`); a plain Error
+      // here is a genuine build-failed exit, so writeStartFailure
+      // lands a `build-failed` record.
+      mkdirSync(join(root, "docs"), { recursive: true });
+      writeFileSync(join(root, "docs", "a.md"), "# hi\n");
+      const result = await runServeCommand([], {
+        cwd: root,
+        version: "test-0.1.0",
+        runBuildOverride: async () => {
+          throw new Error(
+            "revkit build: astro build exited 1. Tail:\n" +
+              "The worker was terminated by signal {SIGKILL}",
+          );
+        },
+      });
+      expect(result.exitCode).not.toBe(0);
+      const failure = readStartFailure(root);
+      expect(failure).toBeDefined();
+      expect(failure?.stage).toBe("build-failed");
+    },
+    10_000,
+  );
+
+  test(
+    "#251 round 6 NIT 1: a .git gitlink pointing at a missing gitdir records 'fingerprintUnknown'",
+    async () => {
+      // Pre-fix (c3fdf13): `computeInputFingerprint` returned
+      // `undefined` here (git ls-files refused on the broken
+      // gitlink), serve collapsed that to the empty-string sentinel
+      // (`?? ""`), and `readStartFailure` then dropped any record
+      // whose fingerprint was empty — the reason WAS written to
+      // disk, then IGNORED on read, and `ensureDaemon` saw no
+      // reason at all. Post-fix: the record carries an explicit
+      // `fingerprintUnknown: true` and `readStartFailure` returns
+      // it. (The ensureDaemon-side single-respawn behaviour is
+      // tested separately in `daemon-bootstrap.test.ts`.)
+      writeFileSync(join(root, ".git"), "gitdir: /does/not/exist\n");
+      mkdirSync(join(root, "docs"), { recursive: true });
+      writeFileSync(join(root, "docs", "a.md"), "# hi\n");
+      const result = await runServeCommand([], {
+        cwd: root,
+        version: "test-0.1.0",
+        runBuildOverride: async () => ({
+          exitCode: 1,
+          stdout: "",
+          stderr: "revkit build: astro build exited 1",
+        }),
+      });
+      expect(result.exitCode).not.toBe(0);
+      const failure = readStartFailure(root);
+      expect(failure).toBeDefined();
+      expect(failure?.inputs.fingerprintUnknown).toBe(true);
+      expect(failure?.inputs.fingerprint).toBeUndefined();
     },
     10_000,
   );

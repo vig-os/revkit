@@ -244,12 +244,15 @@ function listRepoFiles(repoRoot: string): RepoFileListing | undefined {
       // NUL-terminated output: split on \0, drop the empty trailing
       // element after the last NUL, and do NOT trim — a leading or
       // trailing whitespace character IS part of the filename.
+      // #251 round 6 NIT 3: DO NOT split on backslash. Git emits
+      // POSIX forward slashes, so no normalisation is needed; the
+      // old `.split(/[/\\]+/)` mangled a legitimate filename like
+      // `docs/back\slash.mdx` into `docs/back/slash.mdx`, which
+      // lstat then missed — the file's size never entered the hash
+      // and any fix to it was invisible to the MCP respawn gate.
       const files = raw
         .split("\0")
-        .filter((entry) => entry.length > 0)
-        // Git emits POSIX-style forward slashes; still normalise
-        // defensively in case a hostile line sneaks a backslash in.
-        .map((entry) => entry.split(/[/\\]+/).join("/"));
+        .filter((entry) => entry.length > 0);
       files.sort();
       return { source: "git", files };
     } catch {
