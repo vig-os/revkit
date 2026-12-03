@@ -218,6 +218,83 @@ describe.skipIf(!E2E)("revkit build — packaged CLI e2e", () => {
     expect(hits).toEqual([]);
   }, 60_000);
 
+  // #245 part 1 round 4 PROOF: run a real `revkit build --base
+  // /review` against a minimal consumer, then assert the
+  // asset / script / KaTeX URLs all carry the prefix. The round-3
+  // hand-written HTML fixture hid BOTH blockers (check-dist
+  // refusing its own build, and the un-prefixed KaTeX href) —
+  // only a build-pipeline-end-to-end test catches them.
+  //
+  // Guarded by `REVKIT_E2E_BUILD=1` like the other e2e tests in
+  // this file. CI's `Tests` lane sets the flag; the local lane
+  // opts out because the astro build has been observed to need
+  // ~5.8 GiB on a shared vm-dev host.
+  test("real `revkit build --base /review` emits prefixed asset + script URLs; check-dist accepts them", () => {
+    expect(PKG_STORE).not.toBeNull();
+    const store = PKG_STORE!;
+    const revkitBin = join(store, "bin", "revkit");
+
+    // Minimal consumer: a one-page docs tree and a bare vocab.
+    // Nothing exotic — the purpose is to exercise the packaged
+    // flow's base-path plumbing from end to end, not the docs
+    // pipeline.
+    const consumer = mkdtempSync(join(tmpdir(), "revkit-e2e-base-"));
+    cleanupDirs.push(consumer);
+    writeFileSync(
+      join(consumer, "package.json"),
+      JSON.stringify({ name: "e2e-base-consumer", revkit: {} }),
+    );
+    mkdirSync(join(consumer, "docs"));
+    writeFileSync(
+      join(consumer, "docs", "index.mdx"),
+      `---\ntitle: Base Prefix Smoke\ndescription: Sub-path deployment check.\n---\n\n## Base Prefix Smoke 24680\n\nBody paragraph.\n`,
+    );
+    mkdirSync(join(consumer, "vocab"));
+    writeFileSync(
+      join(consumer, "vocab", "terms.yaml"),
+      `schemaVersion: 1\nentries:\n  - id: anchor\n    term: anchor\n    definition: Smoke test.\n`,
+    );
+
+    const stdout = execSync(
+      `"${revkitBin}" build --dir "${consumer}" --base /review`,
+      {
+        encoding: "utf8",
+        env: { ...process.env, HOME: mkdtempSync(join(tmpdir(), "e2e-home-")) },
+      },
+    );
+    // check-dist must accept the build under the new allowlisted
+    // prefix (blocker 1 regression — the previous shape refused
+    // `/review/_astro/*` and exited 1 here).
+    expect(stdout).toContain("astro ok");
+    expect(stdout).toContain("check-dist ok");
+
+    const distIndex = join(consumer, ".revkit", "dist", "index.html");
+    expect(existsSync(distIndex)).toBe(true);
+    const body = readFileSync(distIndex, "utf8");
+
+    // DECISION b — the one well-defined place: the base meta tag.
+    expect(body).toMatch(/<meta name="revkit-base" content="\/review\/"/u);
+
+    // DECISION a — Astro emits every asset href with the prefix.
+    // Script srcs under `/review/_astro/` AT LEAST ONE.
+    expect(body).toMatch(/<script[^>]+src="\/review\/_astro\/[^"]+"/u);
+
+    // BLOCKER 2 — the katex stylesheet's href carries the prefix
+    // (round-3's hand-written fixture did not include a math page,
+    // so the astro config's `head` entry hid this bug).
+    expect(body).toMatch(/<link[^>]+rel="stylesheet"[^>]+href="\/review\/_katex\/katex\.min\.css"/u);
+
+    // Nothing in the served HTML should reference an un-prefixed
+    // `/_astro/` or `/_katex/` href — that would mean something
+    // slipped past the base prefix and into the body. Allow the
+    // `/review/_astro/` + `/review/_katex/` shape; refuse the
+    // bare shape.
+    const bareAstro = Array.from(body.matchAll(/(["'])\/_astro\/[^"'`]+\1/gu));
+    expect(bareAstro).toEqual([]);
+    const bareKatex = Array.from(body.matchAll(/(["'])\/_katex\/[^"'`]+\1/gu));
+    expect(bareKatex).toEqual([]);
+  }, 360_000);
+
   test("consumer with no docs/ fails cleanly (never writes an empty dist)", () => {
     expect(PKG_STORE).not.toBeNull();
     const store = PKG_STORE!;
