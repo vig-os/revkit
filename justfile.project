@@ -314,7 +314,67 @@ test *args:
     # (positional parameters, or an argv array), which just does not offer
     # here — worth doing if this recipe ever grows a wrapper that forwards
     # untrusted input.
-    run_leg packages/cli "{{test_leg_timeout_cli}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- env REVKIT_E2E_BUILD=1 bash -c 'cd packages/cli && bun test --timeout {{bun_test_timeout_ms}} {{ args }}'
+    # FILE ORDER IN THE MEASURED `packages/cli` LEG, AND WHY IT IS AN EXPLICIT
+    # SORTED LIST (issue #289). `bun test` with no positional argument walks
+    # `test/**/*.test.ts` in raw `readdir` order, which is the order the
+    # filesystem returns entries in — not a sorted order. That order is stable
+    # for a given tree, but ONE added file in `test/serve/` can shift where the
+    # existing files land relative to each other (readdir order is not
+    # insertion order either).
+    #
+    # The fd-budget gate's own self-test, `test/serve/fd-budget-script.test.ts`,
+    # spawns ~780 descriptors inside the measured tree via the end-to-end
+    # children that drive `scripts/fd-budget.sh` over real child processes. In
+    # 16 CI runs: when that file ran EARLY, growth was ~1600; when it ran LATE,
+    # the ~780 spike sat on top of the per-cycle #87 accumulation and growth
+    # was ~2300 — over the 1800 budget. PRs #280 and #283 each added one
+    # unrelated `test/serve/` file, flipped the order, and failed the gate
+    # without adding a leak. The two-part fix:
+    #
+    #   1. HERE: pass bun test an EXPLICIT `LC_ALL=C`-sorted file list, with
+    #      `test/serve/fd-budget-script.test.ts` excluded. A new file inserts
+    #      into the sorted list at its name's position and shifts nothing else.
+    #   2. BELOW (outside `run_leg`): run the self-test in its OWN `bun test`
+    #      invocation, so its planted descriptors are not inside the tree that
+    #      `fd-budget.sh` watches.
+    #
+    # Developer `{{ args }}` keeps its old behaviour — a path filter or `-t`
+    # when a human is debugging the cli leg — and is not CI's path. CI runs
+    # `just test` with no args.
+    run_leg packages/cli "{{test_leg_timeout_cli}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- env REVKIT_E2E_BUILD=1 ./scripts/cli-measured-tests.sh --timeout "{{bun_test_timeout_ms}}" {{ args }}
+    # The gate's two self-tests (#86, #289), run OUTSIDE `run_leg` so their
+    # own planted descriptors are not inside the tree `fd-budget.sh` watches
+    # above. Running them under the gate would be the gate measuring itself.
+    #   - `fd-budget-script.test.ts` spawns ~780 descriptors via the
+    #     end-to-end children that drive `scripts/fd-budget.sh` over a real
+    #     child. Left inside, the leg measures peak 6158 / growth 3381.
+    #   - `cli-measured-tests.test.ts` ends with a proof that spawns a full
+    #     `bun test` child over a toy tree, which briefly opens hundreds of
+    #     module-graph fds inside the measured tree; left inside it is the
+    #     same self-measurement loop. Measured on CI (sorted file list,
+    #     this file included): peak 6158 / growth 3381, over the 1800
+    #     budget. Measured excluded: peak 5113 / growth 1580 (f6823d0's
+    #     clean CI run; both numbers reproduce because the sort order is
+    #     deterministic once the `./` prefix is in place).
+    # Only run them when no `{{ args }}` filter is set — a developer passing
+    # a path filter to `just test` is not asking for these legs, and running
+    # them anyway would surprise them.
+    #
+    # WALL-CLOCK BOUND. Wrapped in `timeout --signal=ABRT --kill-after=30s`
+    # with a 180 s budget, the same tool and the same disposition as
+    # `run_leg`. The budget is sized against the cli leg's 540 s: these
+    # two files together are one file of 20 fd-script tests plus seven
+    # ordering tests (one of which spawns a short bun child), so their
+    # measured time is seconds not minutes; 180 s is 3x the worst case
+    # observed, the same safety ratio `run_leg` uses against measured leg
+    # times. An unbounded hang here would reproduce #74's dead-job failure
+    # mode on the files this leg exists to run — the point of #74's
+    # ceilings was that no leg ever runs without one.
+    if [ -z "{{ args }}" ]; then
+      printf '\njust test: === packages/cli:gate-self-tests (outside measured tree, #289) ===\n'
+      timeout --signal=ABRT --kill-after=30s "{{fd_budget_self_test_timeout}}s" \
+        bash -c 'cd packages/cli && bun test --timeout {{bun_test_timeout_ms}} test/serve/fd-budget-script.test.ts test/serve/cli-measured-tests.test.ts'
+    fi
     run_leg packages/review-core "{{test_leg_timeout_review_core}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- bash -c 'cd packages/review-core && bun test --timeout {{bun_test_timeout_ms}} {{ args }}'
     run_leg site/schemas "{{test_leg_timeout_schemas}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- bash -c 'cd site && bun test --timeout {{bun_test_timeout_ms}} src/content/schemas/ {{ args }}'
     run_leg just/check "{{test_leg_timeout_check}}" "{{test_fd_budget_stable}}" "{{test_fd_delta_budget_stable}}" -- just check
@@ -352,6 +412,12 @@ test_leg_timeout_e2e := "720"
 # not the ceiling. A clean run also leaves ZERO `workerd` processes behind
 # (measured: 0 before and 0 after a full leg), so `dispose()` reaps.
 test_leg_timeout_worker := "180"
+
+# Wall-clock bound for the fd-budget gate self-test, run OUTSIDE `run_leg`
+# (#289). Documented alongside the invocation above: 180 s is 3x the worst
+# observed wall-clock for the one file (20 tests, each spawning a short
+# child), the same safety ratio `run_leg` uses against the cli leg's 540 s.
+fd_budget_self_test_timeout := "180"
 
 # The worker leg runs on the SHARED `bun_test_timeout_ms` (10 s), and an
 # earlier revision gave it 30 s. That was wrong, and measuring it is what
@@ -507,11 +573,19 @@ test_fd_budget_playwright := "16384"
 # build whose 1368 tests all passed. Nothing derived from that number was
 # trustworthy, including this budget's own margin.
 #
-# RE-DERIVED FROM RAMP-FREE MEASUREMENTS, and the number did not move. Local
-# `packages/cli` growth is 965 and 1021 on two runs of the p10 statistic
-# (loadavg 3-9); CI's clean runs measured 1284 (run 37117007176) and 1279 (run
-# 37117515667) under `min`, which OVERSTATES growth, so CI's ramp-free figure is
-# at or below those.
+# RE-DERIVED FROM RAMP-FREE MEASUREMENTS. Local `packages/cli` growth is 965
+# and 1021 on two runs of the p10 statistic (loadavg 3-9). The pre-#86 CI
+# runs measured 1284 (run 37117007176) and 1279 (run 37117515667) under `min`,
+# which OVERSTATES growth, so CI's ramp-free figure at that point was at or
+# below those. Since then the gate's own self-test (`fd-budget-script.test.ts`,
+# added for #86) spent 16 CI runs sitting inside the measured tree, flipping
+# between ~1600 and ~2300 as bun's raw readdir order moved it (issue #289) —
+# so neither number for that period was comparable across commits. On dev
+# immediately before #289's fix landed the self-test-inside measurement was
+# 1633; after #289 took the self-test OUT of the measured tree and gave the
+# cli leg an explicit sorted file list, CI growth settled at ~1580, an upward
+# drift of ~296 over the original 1284 that is per-cycle `fs.watch` leak
+# (#87) from test files added since (#280, #283).
 #
 # HOW MUCH p10 UNDERSTATES, measured, because it sets the margin. p10 reads
 # exactly 0.900x the `max - min` figure for a leak starting at the window's
@@ -521,18 +595,20 @@ test_fd_budget_playwright := "16384"
 # at 90% of it.
 #
 # 1800 therefore sits between the measured growth and a doubling of it. The
-# doubling's p10 figure is:
+# doubling's p10 figure is (post-#289 CI number used; local unchanged):
 #
 #   local, onset at the opening:  0.900 x 2 x 1018 = 1832
 #   local, onset >=10% in:       1.000 x 2 x 1018 = 2036
-#   CI,    onset at the opening:  0.900 x 2 x 1284 = 2311
-#   CI,    onset >=10% in:       1.000 x 2 x 1284 = 2568
+#   CI,    onset at the opening:  0.900 x 2 x 1580 = 2844
+#   CI,    onset >=10% in:       1.000 x 2 x 1580 = 3160
 #
 # The worst case is the local one at 1832, which clears 1800 by 32 descriptors
 # (1.8%). MEASURED on the actual test trace in
 # `packages/cli/test/serve/fd-budget.test.ts` ("a planted leak on a settled
 # baseline still trips the growth budget"): growth 1834 against the budget, so
-# 34 descriptors, 1.9%.
+# 34 descriptors, 1.9%. On CI the margin is wider (post-#289 ~1580 against
+# the 1800 budget is ~220 of headroom, i.e. ~14%), and the doubling is well
+# clear of the budget by the arithmetic above.
 #
 # CORRECTION. An earlier revision of this comment justified leaving 1800 alone
 # with "a doubling trips it — 2300-2570 on CI against an 1800 budget, and 1930
@@ -562,13 +638,17 @@ test_fd_budget_playwright := "16384"
 # that reports `unmeasured` repeatedly on CI, rather than occasionally, is the
 # signal worth acting on, and the fix is the warm-up window, not this number.
 #
-# The ~20% CI/local growth gap is NOT the warm-up window. The hypothesis was
-# that CI samples more slowly, so its baseline sits lower and its growth
-# looks inflated — but the arithmetic refutes it: CI's floor is
-# peak-minus-growth = 4687-1284 = 3403, against local 4449-1065 = 3384. Those
-# floors agree to 19 descriptors, so CI really does accumulate ~220 more over
-# the run and the warm-up is not the cause. That residual is unexplained;
-# the budget holds either way, with 40% headroom on the larger number.
+# THE CI/LOCAL GROWTH GAP IS NOT THE WARM-UP WINDOW. The hypothesis was that
+# CI samples more slowly, so its baseline sits lower and its growth looks
+# inflated — but the arithmetic refuted it at the pre-#289 numbers: CI's
+# floor was peak-minus-growth = 4687-1284 = 3403, against local 4449-1065 =
+# 3384. Those floors agreed to 19 descriptors, so CI really did accumulate
+# ~220 more over the run and the warm-up was not the cause. After #289 this
+# arithmetic needs re-doing against the new CI growth (~1580) and the
+# corresponding peak, which the next clean CI run will record; the conclusion
+# should not change, because the self-test's exclusion changes which process
+# tree is measured rather than how growth is computed inside it. The budget
+# holds either way, with the ~14% headroom restated above.
 #
 # LEGS THAT REPORT `NOT MEASURED`, and why that is expected. Three of the six
 # legs finish inside the 2s warm-up — `packages/review-core` (520ms),
