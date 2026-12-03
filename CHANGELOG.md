@@ -123,6 +123,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **fd-budget gate's self-test no longer sits inside the tree it measures**
+  ([#289](https://github.com/vig-os/revkit/issues/289))
+  - `packages/cli/test/serve/fd-budget-script.test.ts` spawns ~780 descriptors inside the measured tree via the
+    end-to-end tests that drive `scripts/fd-budget.sh` over a real child. `bun test` walks `test/**/*.test.ts` in
+    raw `readdir` order, so when this file ran LATE in the measured leg the ~780 spike sat on top of the per-cycle
+    #87 accumulation and growth read ~2300; when it ran EARLY, growth was ~1630. Across 16 CI runs every late
+    placement cleared the 1800 budget and every early one passed, and a single unrelated `test/serve/` file (PRs
+    #280, #283) was enough to flip the order — neither added a leak.
+  - `justfile.project` now runs the measured `packages/cli` leg via `scripts/cli-measured-tests.sh`, which passes
+    `bun test` an explicit `LC_ALL=C`-sorted file list with `test/serve/fd-budget-script.test.ts` excluded. A
+    new file in `test/serve/` inserts into the sorted list at its name's position and shifts nothing else.
+  - The gate self-test runs in its own `bun test` invocation after the measured leg, OUTSIDE `fd-budget.sh`'s
+    watched tree — a gate measuring its own self-test is the loop this fix removes.
+  - Budget numbers are unchanged; the stale `justfile.project` comments quoting CI growth of ~1284 are updated
+    to the post-#289 figure (~1630) with the matching doubling-arithmetic and a pointer to #289. The budget
+    holds with about 170 of headroom on CI (~10%) and the ~34-descriptor margin on the local synthetic
+    doubling trace in `fd-budget.test.ts` is unchanged.
+
 ### Security
 
 ## [0.1.0] - TBD

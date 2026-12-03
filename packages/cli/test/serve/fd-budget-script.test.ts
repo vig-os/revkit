@@ -49,19 +49,25 @@ const DELTA_BUDGET = 1800;
 /** The absolute ceiling the same file sets for the same legs. */
 const CEILING = 8192;
 
-// THESE TESTS PERTURB THE MEASUREMENT THEY LIVE INSIDE, and that is a real
-// constraint rather than an incidental one. `scripts/fd-budget.sh` measures the
-// descriptor count of the whole process TREE, and these tests run inside
-// `bun test`, which is that tree — so every descriptor an end-to-end child opens
-// is a descriptor the cli leg's own growth and peak count. An earlier revision of
-// this file opened 3000 of them and the cli leg reported peak 9499 / growth
-// 6022 against a budget of 1800: this file was the leak it was written to detect.
+// THIS FILE NO LONGER RUNS INSIDE THE MEASURED TREE (issue #289). `justfile.project`
+// runs it in its own `bun test` invocation after the measured `packages/cli` leg
+// and OUTSIDE `fd-budget.sh`, and passes the measured leg an explicit sorted file
+// list that excludes this one. An earlier revision of this file opened 3000
+// descriptors inside the cli leg and the gate reported peak 9499 / growth 6022
+// against a budget of 1800 — this file was the leak it was written to detect.
+// Later, with the bursts shrunk, the ~780 descriptors the end-to-end children
+// still spawned inside the measured tree flipped growth from ~1630 to ~2300
+// depending on where bun's raw readdir order placed the file, which failed PRs
+// (#280, #283) that added no leak at all. The real fix was to take this file
+// out of the measured tree; the bursts below remain SMALL for a different
+// reason, and that reason is stated in the paragraph below.
 //
-// So every burst below is the SMALLEST that still drives its verdict past the
-// matching budget with margin, and each is orders of magnitude under the leg's
-// own ~4450 peak / ~970 growth. The headroom being spent is 1800 - 1284 = 516 of
-// growth on CI and 8192 - 4695 = 3497 of peak, against a perturbation of
-// SETTLED_BURST below — the only burst this file still opens.
+// Every burst below is the SMALLEST that still drives its verdict past the
+// matching budget with margin, each is orders of magnitude under the cli leg's
+// own ~4450 peak / ~1630 CI growth, and the self-test's own `bun test` also
+// has its own wall-clock budget to sit inside. It is not a budget enforced by
+// `fd-budget.sh` anymore, but a wall-clock one — a burst 10x larger changes
+// nothing about the verdict and costs seconds of real time per test.
 //
 // A second, larger burst (51) used to sit here for a test of a step inside the
 // measurement window. It was CUT rather than repaired, and the reason is worth
